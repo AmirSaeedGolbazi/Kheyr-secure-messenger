@@ -5,6 +5,8 @@ from . import livekit_views
 urlpatterns = [
     path('', views.room_list, name='room_list'),
     path('rooms/', views.room_list, name='rooms'),
+    path('manifest.json', views.manifest_json, name='pwa_manifest_json'),
+    path('serviceworker.js', views.service_worker_js, name='pwa_service_worker'),
     path('contacts/', views.contacts, name='contacts'),
     path('rooms/new-group/', views.create_group, name='create_group'),
     path('rooms/<int:room_id>/', views.room_detail, name='room_detail'),
@@ -29,6 +31,7 @@ urlpatterns = [
     path('api/push/public-key/', views.push_public_key_api, name='push_public_key_api'),
     path('api/push/subscribe/', views.push_subscribe_api, name='push_subscribe_api'),
     path('api/push/unsubscribe/', views.push_unsubscribe_api, name='push_unsubscribe_api'),
+    path('api/room/<int:room_id>/active-call-session/', livekit_views.active_call_session_api, name='active_call_session_api'),
     path('api/room/<int:room_id>/create-call-session/', livekit_views.create_call_session_api, name='create_call_session_api'),
     path('api/room/<int:room_id>/livekit-token/<int:session_id>/', livekit_views.livekit_token_api, name='livekit_token_api'),
     path('api/room/<int:room_id>/end-call-session/<int:session_id>/', livekit_views.end_call_session_api, name='end_call_session_api'),

@@ -1,10 +1,29 @@
+import os
+import secrets
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-SECRET_KEY = 'L1CTM_D4uRpzLlL-5tIntUI__4gCs0GU2HnSC4G0eTXItUptoXUVi9qddRPytxwzoEA'
-DEBUG = True
-ALLOWED_HOSTS = ['*']
+
+def _env_bool(name, default=False):
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+DEBUG = _env_bool('DJANGO_DEBUG', False)
+
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY')
+if not SECRET_KEY:
+    if DEBUG:
+        SECRET_KEY = 'dev-only-' + secrets.token_hex(32)
+    else:
+        # Fallback ephemeral key prevents hard-coded secret leakage if env var is unset
+        SECRET_KEY = secrets.token_hex(32)
+
+_raw_hosts = os.environ.get('DJANGO_ALLOWED_HOSTS', '127.0.0.1,localhost')
+ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(',') if h.strip()]
 
 INSTALLED_APPS = [
     "daphne",
@@ -53,6 +72,13 @@ CHANNEL_LAYERS = {
     "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}
 }
 
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'kheyr-rate-limit',
+    }
+}
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
@@ -85,13 +111,29 @@ LOGIN_URL = '/accounts/login/'
 LOGIN_REDIRECT_URL = '/rooms/'
 LOGOUT_REDIRECT_URL = '/accounts/login/'
 
+# Security & Session Hardening
 SESSION_EXPIRE_AT_BROWSER_CLOSE = True
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_REFERRER_POLICY = 'same-origin'
 
-CSRF_TRUSTED_ORIGINS = [
-    'http://localhost', 'http://127.0.0.1',
-    'http://localhost:8080', 'http://127.0.0.1:8080',
-    'http://localhost:3233', 'http://127.0.0.1:3233',
-]
+SECURE_SSL = _env_bool('DJANGO_SECURE_SSL', not DEBUG)
+if SECURE_SSL:
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+_raw_origins = os.environ.get(
+    'DJANGO_CSRF_TRUSTED_ORIGINS',
+    'http://localhost,http://127.0.0.1,http://localhost:8080,http://127.0.0.1:8080,http://localhost:3233,http://127.0.0.1:3233'
+)
+CSRF_TRUSTED_ORIGINS = [o.strip() for o in _raw_origins.split(',') if o.strip()]
 
 PWA_APP_NAME = 'پیام‌رسان خیر'
 PWA_APP_DESCRIPTION = "پیام‌رسان ساده، امن و گروهی"
@@ -113,6 +155,6 @@ PWA_APP_DIR = 'rtl'
 PWA_APP_LANG = 'fa'
 PWA_SERVICE_WORKER_PATH = str(BASE_DIR / 'static' / 'sw.js')
 
-LIVEKIT_API_KEY = 'devkey'
-LIVEKIT_API_SECRET = 'wWfMcq-NM0zQuvQPEnLdY6Pc_YXyfguzjyqkTqNuw0I'
-LIVEKIT_URL = 'ws://127.0.0.1:7880'
+LIVEKIT_API_KEY = os.environ.get('LIVEKIT_API_KEY', 'devkey')
+LIVEKIT_API_SECRET = os.environ.get('LIVEKIT_API_SECRET', '')
+LIVEKIT_URL = os.environ.get('LIVEKIT_URL', 'ws://127.0.0.1:7880')

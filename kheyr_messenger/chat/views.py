@@ -5,12 +5,14 @@ from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse, FileResponse
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
-from django.db.models import Count, Q
 from django.utils import timezone
 from .models import (Room, Message, MessageFile, WipeEpoch, CodeIntegrity,
                      RoomPrefs, MESSAGE_KINDS)
 from accounts.models import UserSettings
 
+
+from django.http import HttpResponse
+from django.conf import settings
 
 def _ui_settings(request):
     return UserSettings.for_user(request.user).to_json()
@@ -59,7 +61,6 @@ def message_payload(m, mf=None):
     return {
         'id': m.id, 'room_id': m.room_id,
         'content': '' if m.deleted_at else m.content,
-        # Message envelope IV; the attachment blob has its own (file_iv).
         'iv': '' if m.deleted_at else m.iv,
         'file_iv': '' if (m.deleted_at or not mf) else mf.iv,
         'encrypted_keys': {} if m.deleted_at else (mf.encrypted_keys if mf else m.encrypted_keys),
@@ -134,19 +135,24 @@ def saved_room_api(request):
 def create_group(request):
     User = get_user_model()
     if request.method == 'POST':
-        name = request.POST.get('name', '').strip()
-        member_ids = request.POST.getlist('members')
+        name = request.POST.get('name', '').strip()[:100]
+        raw_ids = request.POST.getlist('members')
+        member_ids = []
+        for item in raw_ids:
+            for part in str(item).split(','):
+                part = part.strip()
+                if part.isdigit():
+                    member_ids.append(int(part))
         if name and member_ids:
-            room = Room.objects.create(
-                name=name, is_group=True, kind=Room.KIND_GROUP,
-                avatar_color=request.POST.get('avatar_color', '').strip(),
-                topic=request.POST.get('topic', '').strip(),
-            )
-            room.members.add(request.user.id)
-            for uid in member_ids:
-                if uid != str(request.user.id):
-                    room.members.add(uid)
-            return redirect('room_detail', room_id=room.id)
+            active_members = list(User.objects.filter(id__in=member_ids, is_active=True).exclude(id=request.user.id))
+            if active_members:
+                room = Room.objects.create(
+                    name=name, is_group=True, kind=Room.KIND_GROUP,
+                    avatar_color=request.POST.get('avatar_color', '').strip()[:9],
+                    topic=request.POST.get('topic', '').strip()[:500],
+                )
+                room.members.add(request.user, *active_members)
+                return redirect('room_detail', room_id=room.id)
     if not request.GET.get('new'):
         return redirect('room_list')
     saved = Room.ensure_saved_for(request.user)
@@ -181,7 +187,7 @@ def room_messages_api(request, room_id):
     limit = min(int(request.GET.get('limit', 50)), 100)
     before = request.GET.get('before')
     qs = room.messages.filter(epoch=current)
-    if before:
+    if before and str(before).isdigit():
         qs = qs.filter(id__lt=int(before))
     ids = list(qs.order_by('-id').values_list('id', flat=True)[:limit + 1])
     has_more = len(ids) > limit
@@ -270,6 +276,8 @@ def message_pin_api(request, message_id):
     m, err = _get_message_for_user(request, message_id)
     if err:
         return err
+    if m.deleted_at:
+        return JsonResponse({'error': 'deleted'}, status=400)
     body = _json_body(request)
     pin = bool(body.get('pinned', True))
     m.pinned_at = timezone.now() if pin else None
@@ -287,6 +295,8 @@ def message_react_api(request, message_id):
     m, err = _get_message_for_user(request, message_id)
     if err:
         return err
+    if m.deleted_at:
+        return JsonResponse({'error': 'deleted'}, status=400)
     emoji = str(_json_body(request).get('emoji', ''))[:8]
     if not emoji:
         return JsonResponse({'error': 'no emoji'}, status=400)
@@ -318,7 +328,17 @@ def message_delete_api(request, message_id):
         return JsonResponse({'error': 'not yours'}, status=403)
     m.deleted_at = timezone.now()
     m.pinned_at = None
-    m.save(update_fields=['deleted_at', 'pinned_at'])
+    m.content = ''
+    m.iv = ''
+    m.encrypted_keys = {}
+    m.save(update_fields=['deleted_at', 'pinned_at', 'content', 'iv', 'encrypted_keys'])
+    for mf in m.attachments.all():
+        try:
+            if mf.encrypted_file:
+                mf.encrypted_file.delete(save=False)
+        except Exception:
+            pass
+    m.attachments.all().delete()
     _broadcast(m.room, {'type': 'broadcast_message_update', 'update_type': 'delete',
                         'payload': message_payload(m)})
     return JsonResponse({'ok': True})
@@ -326,8 +346,6 @@ def message_delete_api(request, message_id):
 
 @login_required
 def send_message_api(request, room_id):
-    """HTTP twin of the websocket chat_message frame, for cross-room actions
-    (saving a message) where the page holds no socket to the target room."""
     if request.method != 'POST':
         return JsonResponse({'error': 'POST only'}, status=405)
     room = get_object_or_404(Room, id=room_id)
@@ -335,10 +353,12 @@ def send_message_api(request, room_id):
         return JsonResponse({'error': 'forbidden'}, status=403)
     body = _json_body(request)
     content = str(body.get('content', ''))[:200000]
-    iv = str(body.get('iv', ''))[:64]
+    iv = str(body.get('iv', ''))[:128]
     encrypted_keys = body.get('encrypted_keys')
     if not isinstance(encrypted_keys, dict):
         encrypted_keys = {}
+    member_ids = set(str(uid) for uid in room.members.values_list('id', flat=True))
+    encrypted_keys = {k: v for k, v in encrypted_keys.items() if str(k) in member_ids and isinstance(v, dict)}
     kind = body.get('kind', 'text')
     if kind not in MESSAGE_KINDS:
         kind = 'text'
@@ -410,8 +430,6 @@ def members_list_api(request, room_id):
 
 
 FILE_KINDS = {'image', 'video', 'audio', 'voice', 'file'}
-
-# The tag envelope is opaque here; only its shape and size are policed.
 MAX_META_CHARS = 400_000
 
 
@@ -440,15 +458,20 @@ def upload_file_api(request, room_id):
     uploaded = request.FILES.get('file')
     if not uploaded:
         return JsonResponse({'error': 'no file'}, status=400)
-    iv = request.POST.get('iv', '')
+    iv = str(request.POST.get('iv', ''))[:128]
     try:
         encrypted_keys = json.loads(request.POST.get('encrypted_keys', '{}'))
     except Exception:
         encrypted_keys = {}
-    if not isinstance(encrypted_keys, dict) or not encrypted_keys:
+    if not isinstance(encrypted_keys, dict):
+        encrypted_keys = {}
+    member_ids = set(str(uid) for uid in room.members.values_list('id', flat=True))
+    encrypted_keys = {k: v for k, v in encrypted_keys.items() if str(k) in member_ids and isinstance(v, dict)}
+    if not encrypted_keys:
         return JsonResponse({'error': 'no member key sealed'}, status=400)
-    original_name = request.POST.get('original_name', 'file')
-    mime_type = request.POST.get('mime_type', '')
+
+    original_name = str(request.POST.get('original_name', 'file'))[:255]
+    mime_type = str(request.POST.get('mime_type', ''))[:100]
     kind = request.POST.get('kind', '')
     if kind not in FILE_KINDS:
         kind = 'file'
@@ -467,8 +490,6 @@ def upload_file_api(request, room_id):
             return None
 
     epoch = WipeEpoch.current().value
-    # A caption rides the note's own columns; the attachment blob keeps its IV on
-    # MessageFile, so both open with the same per-file key but never share an IV.
     note = Message.objects.create(
         room=room, sender=request.user,
         content=str(request.POST.get('content', ''))[:200000],
@@ -484,7 +505,7 @@ def upload_file_api(request, room_id):
         duration_ms=_int('duration_ms'), width=_int('width'), height=_int('height'),
         size_bytes=uploaded.size or 0, epoch=epoch,
     )
-    mf.encrypted_file.save(uploaded.name, ContentFile(uploaded.read()), save=True)
+    mf.encrypted_file.save(os.path.basename(uploaded.name or 'enc.bin'), ContentFile(uploaded.read()), save=True)
     _broadcast(room, {'type': 'broadcast', 'payload': message_payload(note, mf)})
     from .notifications import fire_new_message_push
     fire_new_message_push(room, request.user)
@@ -505,7 +526,6 @@ def download_file_api(request, file_id):
 
 @login_required
 def file_meta_api(request, file_id):
-    """The encrypted tag envelope of an attachment, for members only."""
     mf = get_object_or_404(MessageFile, id=file_id)
     if not mf.room.members.filter(id=request.user.id).exists():
         return JsonResponse({'error': 'forbidden'}, status=403)
@@ -555,9 +575,46 @@ def wiped(request):
 
 
 def check_username_api(request):
+    User = get_user_model()
     username = request.GET.get('username', '').strip()
     if not username:
         return JsonResponse({'available': False, 'error': 'empty'})
-    exists = CustomUser.objects.filter(username=username).exists()
-
+    exists = User.objects.filter(username=username).exists()
     return JsonResponse({'available': not exists, 'exists': exists})
+
+
+
+
+def manifest_json(request):
+    """Explicit PWA Web App Manifest with valid icons and RTL support."""
+    manifest = {
+        'name': getattr(settings, 'PWA_APP_NAME', 'پیام‌رسان خیر'),
+        'short_name': 'خیر',
+        'description': getattr(settings, 'PWA_APP_DESCRIPTION', 'پیام‌رسان ساده، امن و گروهی'),
+        'start_url': getattr(settings, 'PWA_APP_START_URL', '/rooms/'),
+        'scope': '/',
+        'display': 'standalone',
+        'orientation': 'portrait',
+        'dir': 'rtl',
+        'lang': 'fa',
+        'background_color': getattr(settings, 'PWA_APP_BACKGROUND_COLOR', '#ffffff'),
+        'theme_color': getattr(settings, 'PWA_APP_THEME_COLOR', '#c0392b'),
+        'icons': [
+            {'src': '/static/icons/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'any maskable'},
+            {'src': '/static/icons/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any maskable'},
+        ],
+    }
+    return JsonResponse(manifest, content_type='application/manifest+json')
+
+
+def service_worker_js(request):
+    """Serve static/sw.js with Service-Worker-Allowed: / at root scope."""
+    sw_path = os.path.join(settings.BASE_DIR, 'static', 'sw.js')
+    if os.path.isfile(sw_path):
+        with open(sw_path, 'rb') as f:
+            resp = HttpResponse(f.read(), content_type='application/javascript; charset=utf-8')
+    else:
+        resp = HttpResponse(b'', content_type='application/javascript; charset=utf-8')
+    resp['Service-Worker-Allowed'] = '/'
+    resp['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+    return resp

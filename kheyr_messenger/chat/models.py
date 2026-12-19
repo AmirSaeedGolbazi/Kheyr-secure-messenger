@@ -53,8 +53,6 @@ class Room(models.Model):
         return pref
 
     def title_for(self, user):
-        """A DM is labelled with the peer's name — the stored 'A__B' key is an
-        internal id, not something a member recognises in the chat list."""
         if self.is_group:
             return self.name
         for member in self.members.all():
@@ -64,12 +62,11 @@ class Room(models.Model):
 
     @classmethod
     def private_between(cls, user, other):
-        """The one DM row for this pair, whatever kind the older rows carry."""
         candidates = (cls.objects.filter(is_group=False)
                       .filter(members=user).filter(members=other).order_by('id'))
         for room in candidates:
             if room.members.count() != 2:
-                continue    # a bigger room that merely contains the pair
+                continue
             if room.kind != cls.KIND_PRIVATE:
                 cls.objects.filter(pk=room.pk).update(kind=cls.KIND_PRIVATE)
                 room.kind = cls.KIND_PRIVATE
@@ -154,8 +151,6 @@ class MessageFile(models.Model):
     original_name = models.CharField(max_length=255)
     mime_type = models.CharField(max_length=100, blank=True)
     kind = models.CharField(max_length=12, choices=Message.KIND_CHOICES, default=Message.KIND_FILE)
-    # Opaque AES-GCM envelope of the sender's audio tags ({v, iv, data}); the
-    # server never sees the plaintext, so it is stored and served as-is.
     meta = models.JSONField(default=dict, blank=True)
     duration_ms = models.BigIntegerField(null=True, blank=True)
     width = models.IntegerField(null=True, blank=True)
@@ -166,7 +161,6 @@ class MessageFile(models.Model):
 
 
 class RoomPrefs(models.Model):
-    """Per-user, per-room UI state (mute, chat-list pin/archive, read position)."""
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='room_prefs')
     room = models.ForeignKey(Room, on_delete=models.CASCADE, related_name='user_prefs')
     muted = models.BooleanField(default=False)
@@ -180,9 +174,14 @@ class RoomPrefs(models.Model):
 
 
 class CallSession(models.Model):
+    KIND_AUDIO = 'audio'
+    KIND_VIDEO = 'video'
+    KIND_CHOICES = [(KIND_AUDIO, 'audio'), (KIND_VIDEO, 'video')]
+
     room = models.ForeignKey(Room, on_delete=models.CASCADE, related_name='call_sessions')
     initiator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     encrypted_keys = models.JSONField(default=dict)
+    call_kind = models.CharField(max_length=8, choices=KIND_CHOICES, default=KIND_AUDIO)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     ended_at = models.DateTimeField(null=True, blank=True)
@@ -192,7 +191,6 @@ class CallSession(models.Model):
 
 
 class PushKeys(models.Model):
-    """Singleton holding VAPID keys for Web Push."""
     private_pem = models.TextField(blank=True)
     public_key = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

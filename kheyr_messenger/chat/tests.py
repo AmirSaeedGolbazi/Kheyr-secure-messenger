@@ -472,3 +472,82 @@ class TypingRelayTests(TestCase):
         c = self.consumer()
         asyncio.run(c.broadcast_typing({'from': self.bob.id, 'from_username': 'bob'}))
         self.assertEqual(json.loads(c.sent[0])['from_username'], 'bob')
+
+
+class CallSignalingTests(TestCase):
+    def setUp(self):
+        self.alice = User.objects.create_user('alice', password='x')
+        self.bob = User.objects.create_user('bob', password='x')
+        self.room = make_room(self.alice, self.bob, name='Video Team')
+        self.keys = {
+            str(self.alice.id): {'box': 'a', 'nonce': 'n1', 'sender_pub': 'p1'},
+            str(self.bob.id): {'box': 'b', 'nonce': 'n2', 'sender_pub': 'p1'},
+        }
+        self.client.force_login(self.alice)
+
+    def test_notify_websocket_route_is_registered(self):
+        from .routing import websocket_urlpatterns
+        patterns = [str(p.pattern) for p in websocket_urlpatterns]
+        self.assertTrue(any('notify' in p for p in patterns))
+
+    def test_create_active_and_end_video_call_session(self):
+        with mock.patch('chat.livekit_views._notify_call_ws') as mock_ws, \
+             mock.patch('chat.notifications.fire_call_invite_push') as mock_push:
+            res = self.client.post(
+                reverse('create_call_session_api', args=[self.room.id]),
+                json.dumps({'encrypted_keys': self.keys, 'call_kind': 'video'}),
+                content_type='application/json',
+            )
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data['call_kind'], 'video')
+        sid = data['call_session_id']
+        mock_ws.assert_called_once()
+        self.assertEqual(mock_ws.call_args.args[1]['call_kind'], 'video')
+        self.assertEqual(mock_ws.call_args.kwargs['exclude_user_id'], self.alice.id)
+        mock_push.assert_called_once_with(self.room, self.alice, sid, 'video')
+
+        self.client.force_login(self.bob)
+        active = self.client.get(reverse('active_call_session_api', args=[self.room.id])).json()
+        self.assertTrue(active['active'])
+        self.assertEqual(active['session']['id'], sid)
+        self.assertEqual(active['session']['call_kind'], 'video')
+        self.assertTrue(active['session']['has_key'])
+
+        self.client.force_login(self.alice)
+        with mock.patch('chat.livekit_views._notify_call_ws') as mock_end_ws:
+            end_res = self.client.post(reverse('end_call_session_api', args=[self.room.id, sid]))
+        self.assertEqual(end_res.status_code, 200)
+        mock_end_ws.assert_called_once()
+        self.assertEqual(mock_end_ws.call_args.args[1]['type'], 'broadcast_call_ended')
+
+        after = self.client.get(reverse('active_call_session_api', args=[self.room.id])).json()
+        self.assertFalse(after['active'])
+
+    def test_call_push_notification_payload_and_prefs(self):
+        from .notifications import _send_call_all
+        keys = PushKeys.current()
+        keys.public_key, keys.private_pem = 'PUB', 'PEM'
+        keys.save()
+        PushSubscription.objects.create(
+            user=self.bob, endpoint='https://push.example/call',
+            keys={'keys': {'p256dh': 'AAA', 'auth': 'BBB'}},
+        )
+        prefs = UserSettings.for_user(self.bob)
+        prefs.push_on = True
+        prefs.save()
+
+        with mock.patch('chat.webpush_min.send_push') as mock_send:
+            _send_call_all(self.room.id, self.alice.id, 'alice', 42, 'video')
+        mock_send.assert_called_once()
+        payload = json.loads(mock_send.call_args.args[2])
+        self.assertEqual(payload['type'], 'call_invite')
+        self.assertEqual(payload['call_kind'], 'video')
+        self.assertEqual(payload['call_session_id'], 42)
+        self.assertIn('join_call=42', payload['url'])
+        self.assertIn('call_kind=video', payload['url'])
+
+        RoomPrefs.objects.create(room=self.room, user=self.bob, muted=True)
+        with mock.patch('chat.webpush_min.send_push') as mock_send_muted:
+            _send_call_all(self.room.id, self.alice.id, 'alice', 43, 'video')
+        mock_send_muted.assert_not_called()

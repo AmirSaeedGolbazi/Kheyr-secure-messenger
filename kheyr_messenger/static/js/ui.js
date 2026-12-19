@@ -1,6 +1,5 @@
 /* ============================================================
    Kheyr UI core — prefs, keys, toasts, time, service worker
-   (unpinned module; pinned modules may rely on window.UI)
    ============================================================ */
 (function () {
     'use strict';
@@ -120,7 +119,7 @@
         setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 350); }, ms || 3200);
     };
 
-    /* ---------- feedback sound (synthesised, no assets) ---------- */
+    /* ---------- feedback sound ---------- */
     let audioCtx = null;
     UI.ping = function (kind) {
         if (UI.prefs.sounds === false) return;
@@ -162,24 +161,36 @@
                 cached = CryptoHelpers.keyPairFromSeed(CryptoHelpers.secretKeyFromB64(seedB64));
             }
         } catch (e) {}
-        /* A cached seed is only ours while the server still lists the key derived
-           from it. A security wipe re-salts every account, and reusing the stale
-           key would seal messages to a public key nobody holds. */
+
         if (cached && keys.public_key === CryptoHelpers.publicKeyToB64(cached.publicKey)) {
+            sessionStorage.removeItem('chat_password_temp');
             window.__MY_KEYPAIR = cached;
             return cached;
         }
 
         let pwd = sessionStorage.getItem('chat_password_temp');
+        sessionStorage.removeItem('chat_password_temp');
+
         if (!pwd && opts.prompt !== false) pwd = await UI.askPassword(opts.requiredText);
         if (!pwd) throw new Error('locked');
-        sessionStorage.setItem('chat_password_temp', pwd);
 
         const seed = await CryptoHelpers.deriveSeed(uname, pwd, keys.crypto_salt);
+        pwd = null;
         const kp = CryptoHelpers.keyPairFromSeed(seed);
         await KeyDB.set('seed_' + uname, CryptoHelpers.secretKeyToB64(seed));
-        if (keys.public_key !== CryptoHelpers.publicKeyToB64(kp.publicKey)) {
-            await UI.postJSON('/accounts/api/set-public-key/', { public_key: CryptoHelpers.publicKeyToB64(kp.publicKey) });
+
+        const pubB64 = CryptoHelpers.publicKeyToB64(kp.publicKey);
+        if (keys.public_key !== pubB64) {
+            const ts = Math.floor(Date.now() / 1000);
+            const nonce = nacl.randomBytes(nacl.box.nonceLength);
+            const challenge = new TextEncoder().encode(`kheyr-pk-proof:${uname}:${ts}`);
+            const boxed = nacl.box(challenge, nonce, kp.publicKey, kp.secretKey);
+            await UI.postJSON('/accounts/api/set-public-key/', {
+                public_key: pubB64,
+                proof_ts: ts,
+                proof_nonce: CryptoHelpers.b64(nonce),
+                proof_box: CryptoHelpers.b64(boxed),
+            });
         }
         window.__MY_KEYPAIR = kp;
         return kp;
@@ -266,27 +277,23 @@
             const sub = reg && await reg.pushManager.getSubscription();
             if (sub) {
                 await UI.postJSON('/api/push/unsubscribe/', { endpoint: sub.endpoint });
-                try { await sub.unsubscribe(); } catch (e) {}
+                await sub.unsubscribe();
             }
         },
-        status() {
-            return UI.sw.reg().then(async reg => {
-                const sub = reg && await reg.pushManager.getSubscription();
-                return {
-                    sw: !!reg,
-                    permission: typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
-                    subscribed: !!sub,
-                    endpoint: sub ? sub.endpoint.slice(0, 48) + '…' : null,
-                };
-            });
+        async status() {
+            if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+                return { sw: false, permission: 'denied', subscribed: false };
+            }
+            const reg = await UI.sw.reg();
+            const sub = reg && await reg.pushManager.getSubscription();
+            return {
+                sw: !!reg,
+                permission: typeof Notification !== 'undefined' ? Notification.permission : 'default',
+                subscribed: !!sub,
+            };
         },
     };
 
-    /* ---------- boot ---------- */
-    UI.applyPrefs({});
-    if (navigator.serviceWorker) {
-        window.addEventListener('load', () => UI.sw.register());
-    }
-
     window.UI = UI;
+    UI.applyPrefs({});
 })();

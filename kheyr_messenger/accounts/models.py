@@ -7,6 +7,7 @@ class CustomUser(AbstractUser):
     duress_password = models.CharField(max_length=128, blank=True)
     public_key = models.CharField(max_length=64, blank=True)
     crypto_salt = models.CharField(max_length=64, blank=True)
+    wipe_epoch = models.BigIntegerField(default=0)
 
     def set_duress_password(self, raw):
         self.duress_password = make_password(raw)
@@ -68,7 +69,6 @@ class ProfilePhoto(models.Model):
 
     @classmethod
     def add(cls, user, uploaded):
-        """The newest upload becomes the active picture."""
         with transaction.atomic():
             cls.objects.filter(user=user).update(is_active=False)
             return cls.objects.create(user=user, image=uploaded, is_active=True)
@@ -86,7 +86,6 @@ class ProfilePhoto(models.Model):
                 self.save(update_fields=['is_active'])
 
     def remove(self):
-        """Drop the row and its file; losing the active one promotes the newest left."""
         was_active = self.is_active
         user_id = self.user_id
         self.image.delete(save=False)

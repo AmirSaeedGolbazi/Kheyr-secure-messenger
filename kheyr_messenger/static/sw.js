@@ -3,7 +3,7 @@
    a cache-first policy would hand an old chat.js to checkCodeIntegrity() and
    trigger a key wipe. Fonts and icons are immutable and may be served stale. */
 
-const VERSION = 'kheyr-v5';
+const VERSION = 'kheyr-v6';
 const ASSET_CACHE = `${VERSION}-assets`;
 const PAGE_CACHE = `${VERSION}-pages`;
 
@@ -90,34 +90,92 @@ self.addEventListener('push', (e) => {
     let data = {};
     try { data = e.data ? e.data.json() : {}; } catch (err) { data = {}; }
 
+    const isCall = data.type === 'call_invite';
     const room = data.room_id || null;
-    const tag = room ? `kheyr-room-${room}` : 'kheyr';
-    const body = {
+    const callSessionId = data.call_session_id || null;
+    const callKind = data.call_kind === 'video' ? 'video' : 'audio';
+    const title = data.title || 'پیام‌رسان خیر';
+    const tag = isCall && room && callSessionId
+        ? `kheyr-call-${room}-${callSessionId}`
+        : (room ? `kheyr-room-${room}` : 'kheyr');
+    const url = data.url || (
+        isCall && room && callSessionId
+            ? `/rooms/${room}/?join_call=${callSessionId}&call_kind=${callKind}`
+            : (room ? `/rooms/${room}/` : '/rooms/')
+    );
+
+    const options = {
         tag,
         renotify: true,
-        title: data.title || 'پیام‌رسان خیر',
-        body: data.body || 'پیام جدید دارید.',
+        body: data.body || (isCall ? 'تماس ورودی جدید' : 'پیام جدید دارید.'),
         icon: '/static/icons/icon-192.png',
         badge: '/static/icons/icon-192.png',
         dir: 'rtl',
         lang: 'fa',
-        data: { room_id: room },
-        vibrate: [80, 40, 80],
+        data: {
+            type: isCall ? 'call_invite' : 'message',
+            room_id: room,
+            call_session_id: callSessionId,
+            call_kind: callKind,
+            url,
+        },
+        vibrate: isCall ? [220, 100, 220, 100, 220] : [80, 40, 80],
+        requireInteraction: isCall,
     };
-    if (room) body.actions = [{ action: 'reply', title: 'باز کردن' }];
-    e.waitUntil(self.registration.showNotification('پیام‌رسان خیر', body));
+
+    if (isCall && room && callSessionId) {
+        options.actions = [
+            { action: 'join', title: 'پیوستن به تماس' },
+            { action: 'dismiss', title: 'رد کردن' },
+        ];
+    } else if (room) {
+        options.actions = [{ action: 'reply', title: 'باز کردن' }];
+    }
+
+    e.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener('notificationclick', (e) => {
     e.notification.close();
-    const room = e.notification.data && e.notification.data.room_id;
-    const target = room ? `/rooms/${room}/` : '/rooms/';
+    if (e.action === 'dismiss') return;
+
+    const info = e.notification.data || {};
+    const room = info.room_id;
+    const isCall = info.type === 'call_invite' && room && info.call_session_id;
+    const roomPath = room ? `/rooms/${room}/` : '/rooms/';
+    const target = info.url || (
+        isCall
+            ? `${roomPath}?join_call=${info.call_session_id}&call_kind=${info.call_kind === 'video' ? 'video' : 'audio'}`
+            : roomPath
+    );
+
     e.waitUntil((async () => {
         const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         for (const client of all) {
-            if ('focus' in client) {
-                if (client.url.includes(target)) return client.focus();
-                return client.navigate(target).then(() => client.focus());
+            if (!('focus' in client)) continue;
+            let sameRoom = false;
+            try {
+                sameRoom = new URL(client.url).pathname === roomPath;
+            } catch (err) {
+                sameRoom = false;
+            }
+            if (sameRoom) {
+                await client.focus();
+                if (isCall) {
+                    client.postMessage({
+                        type: 'kheyr:join-call',
+                        room_id: Number(room),
+                        call_session_id: Number(info.call_session_id),
+                        call_kind: info.call_kind === 'video' ? 'video' : 'audio',
+                    });
+                }
+                return client;
+            }
+        }
+        for (const client of all) {
+            if ('navigate' in client && 'focus' in client) {
+                await client.navigate(target);
+                return client.focus();
             }
         }
         return self.clients.openWindow(target);

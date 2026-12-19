@@ -26,6 +26,8 @@
 
     let keyPair = null;
     let memberKeys = {};
+    let memberNames = {};
+    let keyChanges = [];
     let ws = null, wsReady = false;
     let hasMore = true, loadingOlder = false, oldestId = null;
     let unseen = 0, typingTimer = null, typingHide = null;
@@ -53,10 +55,182 @@
         try { await unlock(); } catch (e2) { return; }
     }
 
+    /* ---------- encrypted filename helpers ---------- */
+    const GENERIC_FILE_NAMES = {
+        image: 'image.enc',
+        video: 'video.enc',
+        audio: 'audio.enc',
+        voice: 'voice.enc',
+        file: 'file.enc',
+    };
+    const KIND_FALLBACK_LABELS = {
+        image: 'عکس',
+        video: 'ویدیو',
+        audio: 'موسیقی',
+        voice: 'پیام صوتی',
+        file: 'فایل',
+    };
+    function isPlaceholderName(name) {
+        return /^(enc\.bin|file\.bin|(image|video|audio|voice|file)\.enc)$/i.test(String(name || '').trim());
+    }
+    function genericNameFor(kind) {
+        return GENERIC_FILE_NAMES[kind] || 'file.enc';
+    }
+    function fallbackLabelFor(m) {
+        const k = (m && (m.file_kind || m.kind)) || 'file';
+        if (m && m.file_name && !isPlaceholderName(m.file_name)) return m.file_name;
+        return KIND_FALLBACK_LABELS[k] || 'فایل';
+    }
+    async function resolveFileName(m) {
+        if (!m) return 'فایل';
+        if (m.has_meta && m.file_id && typeof Tags !== 'undefined') {
+            const cached = Tags.peek(m.file_id);
+            if (cached && cached.original_name) return cached.original_name;
+            try {
+                const loaded = await Tags.load(m, keyPair, me.id);
+                if (loaded && loaded.original_name) return loaded.original_name;
+            } catch (e) {}
+        }
+        return fallbackLabelFor(m);
+    }
+
+    /* ---------- TOFU key pinning & safety numbers ---------- */
+    function paintKeyChangeBanner() {
+        const bar = UI.q('#key-change-banner');
+        const names = UI.q('#key-change-names');
+        if (!bar) return;
+        if (!keyChanges.length) {
+            bar.style.display = 'none';
+            return;
+        }
+        if (names) {
+            names.textContent = 'کلید عمومی تغییر کرده برای: ' + keyChanges.map(c => c.username).join('، ');
+        }
+        bar.style.display = 'flex';
+    }
+
+    async function verifyAndPinMemberKeys(keysObj) {
+        const changes = [];
+        for (const [uid, pub] of Object.entries(keysObj || {})) {
+            if (!pub || String(uid) === String(me.id)) continue;
+            const pinKey = 'pinned_pk_' + uid;
+            let pinned = null;
+            try { pinned = await KeyDB.get(pinKey); } catch (e) { pinned = null; }
+            if (!pinned || !pinned.pub) {
+                try {
+                    await KeyDB.set(pinKey, {
+                        pub,
+                        username: memberNames[uid] || '',
+                        firstSeen: Date.now(),
+                    });
+                } catch (e) {}
+            } else if (pinned.pub !== pub) {
+                changes.push({
+                    uid: String(uid),
+                    username: memberNames[uid] || pinned.username || ('کاربر ' + uid),
+                    oldPub: pinned.pub,
+                    newPub: pub,
+                });
+            }
+        }
+        keyChanges = changes;
+        paintKeyChangeBanner();
+        return changes;
+    }
+
+    async function openSafetyModal() {
+        const ov = UI.q('#safety-overlay');
+        const host = UI.q('#safety-diff-list');
+        if (!ov || !host) return;
+        host.innerHTML = '';
+        for (const ch of keyChanges) {
+            const oldFp = await CryptoHelpers.keyFingerprint(ch.oldPub);
+            const newFp = await CryptoHelpers.keyFingerprint(ch.newPub);
+            const item = document.createElement('div');
+            item.className = 'fp-item warn';
+            item.innerHTML =
+                `<div class="fp-head"><span>${UI.esc(ch.username)}</span><span class="fp-status">تغییر کرده</span></div>` +
+                `<div class="muted small">کلید قبلی:</div>` +
+                `<div class="fp-code old">${UI.esc(oldFp || '—')}</div>` +
+                `<div class="muted small">کلید جدید دریافت‌شده از سرور:</div>` +
+                `<div class="fp-code new">${UI.esc(newFp || '—')}</div>`;
+            host.appendChild(item);
+        }
+        ov.classList.add('show');
+    }
+
+    async function acceptChangedKeys() {
+        for (const ch of keyChanges) {
+            try {
+                await KeyDB.set('pinned_pk_' + ch.uid, {
+                    pub: ch.newPub,
+                    username: ch.username,
+                    firstSeen: Date.now(),
+                });
+            } catch (e) {}
+        }
+        keyChanges = [];
+        paintKeyChangeBanner();
+        const ov = UI.q('#safety-overlay');
+        if (ov) ov.classList.remove('show');
+        UI.toast('کلید جدید تأیید و روی این دستگاه ذخیره شد', 'ok', 2200);
+    }
+
+    function assertKeysTrusted() {
+        if (!keyChanges.length) return true;
+        paintKeyChangeBanner();
+        UI.toast('کلید امنیتی یکی از اعضا تغییر کرده؛ ابتدا آن را بررسی و تأیید کنید', 'err', 4500);
+        openSafetyModal();
+        return false;
+    }
+
+    UI.q('#btn-safety-open') && UI.q('#btn-safety-open').addEventListener('click', openSafetyModal);
+    UI.q('#safety-cancel') && UI.q('#safety-cancel').addEventListener('click', () => {
+        const ov = UI.q('#safety-overlay');
+        if (ov) ov.classList.remove('show');
+    });
+    UI.q('#btn-accept-new-keys') && UI.q('#btn-accept-new-keys').addEventListener('click', acceptChangedKeys);
+
+    async function loadMemberNames() {
+        try {
+            const md = await UI.getJSON(`/api/room/${room.id}/members/`);
+            const map = {};
+            (md.members || []).forEach(u => { map[String(u.id)] = u.username; });
+            memberNames = map;
+        } catch (e) {}
+    }
+
+    async function renderDrawerFingerprints() {
+        const list = UI.q('#drawer-fingerprints');
+        if (!list) return;
+        list.innerHTML = '';
+        const changedIds = new Set(keyChanges.map(c => String(c.uid)));
+        const entries = Object.entries(memberKeys || {});
+        if (!entries.length) {
+            list.innerHTML = '<li class="muted small">کلیدی در دسترس نیست.</li>';
+            return;
+        }
+        for (const [uid, pub] of entries) {
+            const fp = await CryptoHelpers.keyFingerprint(pub);
+            const isMe = String(uid) === String(me.id);
+            const isChanged = changedIds.has(String(uid));
+            const li = document.createElement('li');
+            li.className = 'fp-item' + (isChanged ? ' warn' : '');
+            const label = (memberNames[uid] || (isMe ? me.username : ('کاربر ' + uid))) + (isMe ? ' (شما)' : '');
+            li.innerHTML =
+                `<div class="fp-head"><span>${UI.esc(label)}</span>` +
+                `<span class="fp-status">${isChanged ? 'تغییر کرده!' : (isMe ? 'کلید شما' : 'پین شده')}</span></div>` +
+                `<div class="fp-code">${UI.esc(fp || '—')}</div>`;
+            list.appendChild(li);
+        }
+    }
+
     try {
+        await loadMemberNames();
         const mk = await UI.getJSON(`/api/room/${room.id}/members-public-keys/`);
         memberKeys = {};
         for (const [uid, pub] of Object.entries(mk.keys || {})) { if (pub) memberKeys[uid] = pub; }
+        await verifyAndPinMemberKeys(memberKeys);
     } catch (e) { UI.toast('کلیدهای اعضا دریافت نشد', 'err'); }
 
     /* ------------------------------------------------------------------
@@ -111,6 +285,7 @@
             else if (d.type === 'message_update') onIncoming(d);
             else if (d.type === 'typing') showTyping(d.from_username);
             else if (d.type === 'call_group_invite') handleCallInvite(d);
+            else if (d.type === 'call_ended') handleCallEnded(d);
         };
     }
 
@@ -257,7 +432,12 @@
         UI.q('b', q).textContent = parent.sender_username;
         const span = UI.q('span', q);
         if (parent.kind === 'deleted') span.textContent = 'پیام حذف شده';
-        else if (!parent.content) span.textContent = parent.file_name || 'پیوست';
+        else if (!parent.content) {
+            span.textContent = fallbackLabelFor(parent);
+            if (parent.has_meta && parent.file_id) {
+                resolveFileName(parent).then(n => { span.textContent = n; });
+            }
+        }
         else {
             span.textContent = '…';
             decryptText(parent).then(t => { span.textContent = t.slice(0, 80); });
@@ -415,7 +595,10 @@
                 elAlbum = UI.q('.mal', card), elArt = UI.q('.art img', card),
                 elGlyph = UI.q('.art .icon', card);
             let tags = Tags.peek(m.file_id);
-            elTitle.textContent = (m.file_name || 'موسیقی').replace(/\.[a-z0-9]+$/i, '');
+            const fallbackTitle = fallbackLabelFor(m);
+            elTitle.textContent = isPlaceholderName(m.file_name)
+                ? fallbackTitle
+                : (m.file_name || 'موسیقی').replace(/\.[a-z0-9]+$/i, '');
             elArtist.textContent = m.sender_username || '';
             elAlbum.style.display = 'none';
             UI.q('.mdur', card).textContent = m.duration_ms ? UI.mmss(m.duration_ms) : '';
@@ -424,6 +607,7 @@
                 if (!t) return;
                 tags = t;
                 if (t.title) elTitle.textContent = t.title;
+                else if (t.original_name) elTitle.textContent = t.original_name.replace(/\.[a-z0-9]+$/i, '');
                 const line = [];
                 const who = t.artist || t.albumArtist || m.sender_username || '';
                 if (who) line.push(who);
@@ -476,15 +660,20 @@
             '<span class="glyph">' + UI.icon('file') + '</span>' +
             '<span class="fmeta"><span class="name truncate"></span><span class="size"></span></span>' +
             '<button type="button" class="btn btn-ghost btn-sm dl">' + UI.icon('download') + '</button>';
-        UI.q('.name', card).textContent = m.file_name || 'فایل';
+        const nameEl = UI.q('.name', card);
+        nameEl.textContent = fallbackLabelFor(m);
+        if (m.has_meta) {
+            resolveFileName(m).then(n => { nameEl.textContent = n; });
+        }
         UI.q('.size', card).textContent = UI.bytes(m.size_bytes);
         UI.q('.dl', card).addEventListener('click', async () => {
             const btn = UI.q('.dl', card);
             btn.disabled = true;
             try {
                 const u = await MediaCache.url(m, keyPair, me.id);
+                const dlName = await resolveFileName(m);
                 const a = document.createElement('a');
-                a.href = u; a.download = m.file_name || 'file';
+                a.href = u; a.download = dlName || 'file';
                 document.body.appendChild(a); a.click(); a.remove();
             } catch (e) { UI.toast('دانلود ناموفق', 'err'); }
             btn.disabled = false;
@@ -502,7 +691,8 @@
         for (const m of imgs) {
             try {
                 const u = await MediaCache.url(m, keyPair, me.id);
-                items.push({ url: u, type: 'image', name: m.file_name, id: m.id });
+                const realName = m.has_meta ? await resolveFileName(m) : m.file_name;
+                items.push({ url: u, type: 'image', name: realName, id: m.id });
             } catch (e) {}
         }
         Gallery.open(items, Math.max(0, items.findIndex(i => i.id === Number(startId))));
@@ -542,6 +732,7 @@
     }
 
     async function sendVote(pollMsg, optionIndex) {
+        if (!assertKeysTrusted()) return;
         if (!wsReady) return UI.toast('اتصال برقرار نیست', 'err');
         if (!Object.keys(memberKeys).length) return UI.toast('کلید اعضا نیست', 'err');
         const text = Polls.encodeVote(optionIndex, pollMsg.id);
@@ -696,16 +887,20 @@
             if (!Object.keys(keys).length) return UI.toast('کلید عمومی خودتان آماده نیست', 'err');
             if (m.file_id) {
                 const blob = await MediaCache.blob(m, keyPair, me.id);
-                const file = new File([blob], m.file_name || ('media-' + m.id),
+                const realName = await resolveFileName(m);
+                const targetKind = m.file_kind || m.kind;
+                const file = new File([blob], realName || ('media-' + m.id),
                                       { type: m.mime_type || blob.type || 'application/octet-stream' });
-                const enc = await CryptoHelpers.encryptFileForMembers(file, keys);
+                const metaPayload = { original_name: file.name };
+                const enc = await CryptoHelpers.encryptFileForMembers(file, keys, metaPayload);
                 const fd = new FormData();
                 fd.append('file', enc.blob, 'enc.bin');
                 fd.append('iv', enc.iv);
                 fd.append('encrypted_keys', JSON.stringify(enc.encrypted_keys));
-                fd.append('original_name', file.name);
+                fd.append('original_name', genericNameFor(targetKind));
                 fd.append('mime_type', file.type);
-                fd.append('kind', m.file_kind || m.kind);
+                fd.append('kind', targetKind);
+                if (enc.meta_enc) fd.append('meta', JSON.stringify(enc.meta_enc));
                 if (m.duration_ms) fd.append('duration_ms', m.duration_ms);
                 if (m.width) fd.append('width', m.width);
                 if (m.height) fd.append('height', m.height);
@@ -768,8 +963,10 @@
             if (a === 'media') {
                 const k = m.file_kind || m.kind;
                 if (k === 'video') {
-                    try { Gallery.open([{ url: await MediaCache.url(m, keyPair, me.id), type: 'video', name: m.file_name }], 0); }
-                    catch (err) {}
+                    try {
+                        const vName = await resolveFileName(m);
+                        Gallery.open([{ url: await MediaCache.url(m, keyPair, me.id), type: 'video', name: vName }], 0);
+                    } catch (err) {}
                 } else openGallery(m.id);
             }
         };
@@ -811,7 +1008,12 @@
         replyTo = m;
         const strip = UI.q('#reply-strip');
         UI.q('#reply-strip-name').textContent = m.sender_username;
-        UI.q('#reply-strip-text').textContent = m.file_id ? (m.file_name || 'پیوست') : 'پیام';
+        UI.q('#reply-strip-text').textContent = m.file_id ? fallbackLabelFor(m) : 'پیام';
+        if (m.file_id && m.has_meta) {
+            resolveFileName(m).then(n => {
+                if (replyTo && replyTo.id === m.id) UI.q('#reply-strip-text').textContent = n;
+            });
+        }
         if (m.content) decryptText(m).then(t => {
             if (replyTo && replyTo.id === m.id) UI.q('#reply-strip-text').textContent = t.slice(0, 60);
         });
@@ -834,7 +1036,14 @@
         const label = UI.q('#pin-bar-text');
         label.textContent = '…';
         label.dataset.id = id;
-        if (m.file_id) label.textContent = 'پین: ' + (m.file_name || 'پیوست');
+        if (m.file_id) {
+            label.textContent = 'پین: ' + fallbackLabelFor(m);
+            if (m.has_meta) {
+                resolveFileName(m).then(n => {
+                    if (String(label.dataset.id) === String(id)) label.textContent = 'پین: ' + n;
+                });
+            }
+        }
         else decryptText(m).then(t => { if (String(label.dataset.id) === String(id)) label.textContent = 'پین ' + m.sender_username + ': ' + t.slice(0, 70); });
     }
     UI.q('#pin-bar') && UI.q('#pin-bar').addEventListener('click', (e) => {
@@ -913,6 +1122,7 @@
     async function send() {
         const text = input.value.trim();
         if (!text) return;
+        if (!assertKeysTrusted()) return;
         if (!wsReady) return UI.toast('اتصال برقرار نیست، کمی صبر کنید', 'err');
         if (!Object.keys(memberKeys).length) return UI.toast('کلید عمومی اعضا نیست', 'err');
         try {
@@ -1009,6 +1219,7 @@
     window.addEventListener('pagehide', stopCamera);
 
     async function composePoll() {
+        if (!assertKeysTrusted()) return;
         const p = await Polls.compose();
         if (!p) return;
         if (!wsReady) return UI.toast('اتصال برقرار نیست', 'err');
@@ -1020,15 +1231,17 @@
     }
 
     async function uploadOne(file, forcedKind, durationHint, caption) {
+        if (!assertKeysTrusted()) return false;
         const mime = file.type || '';
         let kind = forcedKind || MediaCache.kindOf(mime, '');
         const progress = UI.q('#upload-progress');
         progress.style.display = 'block';
         progress.textContent = 'رمزنگاری ' + (file.name || '') + '…';
         try {
-            /* read tags while the file is still plaintext; they travel sealed with it */
+            /* read tags while the file is still plaintext; always seal original_name inside E2EE meta */
             const tags = kind === 'audio' ? await Tags.read(file) : null;
-            const enc = await CryptoHelpers.encryptFileForMembers(file, memberKeys, tags, caption);
+            const metaPayload = Object.assign({}, tags || {}, { original_name: file.name || 'file' });
+            const enc = await CryptoHelpers.encryptFileForMembers(file, memberKeys, metaPayload, caption);
             const meta = (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'voice')
                 ? await MediaCache.probe(file, kind === 'image' ? 'image' : (kind === 'video' ? 'video' : 'audio'))
                 : {};
@@ -1037,7 +1250,8 @@
             fd.append('file', enc.blob, 'enc.bin');
             fd.append('iv', enc.iv);
             fd.append('encrypted_keys', JSON.stringify(enc.encrypted_keys));
-            fd.append('original_name', file.name || 'file');
+            /* Never send real filename in plaintext to server/Django admin */
+            fd.append('original_name', genericNameFor(kind));
             fd.append('mime_type', mime);
             fd.append('kind', kind);
             const ms = durationHint || meta.duration_ms;
@@ -1175,9 +1389,12 @@
         try {
             const d = await UI.getJSON(`/api/room/${room.id}/members/`);
             const ul = UI.q('#drawer-members');
-            ul.innerHTML = (d.members || []).map(u =>
-                `<li class="contact-row"><span class="avatar sm">${UI.esc(u.username.slice(0, 1).toUpperCase())}</span><span class="n">${UI.esc(u.username)}</span></li>`).join('');
+            ul.innerHTML = (d.members || []).map(u => {
+                memberNames[String(u.id)] = u.username;
+                return `<li class="contact-row"><span class="avatar sm">${UI.esc(u.username.slice(0, 1).toUpperCase())}</span><span class="n">${UI.esc(u.username)}</span></li>`;
+            }).join('');
         } catch (e) {}
+        await renderDrawerFingerprints();
         try {
             const d = await UI.getJSON(`/api/room/${room.id}/media/?kind=image`);
             const grid = UI.q('#drawer-media');
@@ -1209,7 +1426,18 @@
     UI.q('#btn-room-info') && UI.q('#btn-room-info').addEventListener('click', openDrawer);
     UI.q('#room-who') && UI.q('#room-who').addEventListener('click', openDrawer);
     UI.q('#drawer-close') && UI.q('#drawer-close').addEventListener('click', () => setDrawer(false));
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { setDrawer(false); Gallery.close(); } });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            setDrawer(false);
+            Gallery.close();
+            const safOv = UI.q('#safety-overlay');
+            if (safOv) safOv.classList.remove('show');
+            if (callUI && callUI.box && callUI.box.classList.contains('lk-fullscreen')) {
+                callUI.box.classList.remove('lk-fullscreen');
+                syncFsUI();
+            }
+        }
+    });
 
     [['toggle-mute-room', 'muted'], ['toggle-pin-room', 'pinned'], ['toggle-archive-room', 'archived']].forEach(([id, key]) => {
         const el = UI.q('#' + id);
@@ -1257,22 +1485,265 @@
        livekit calls
        ------------------------------------------------------------------ */
     const callUI = {
-        box: UI.q('#group-call-box'), local: UI.q('#lk-local-box'), remote: UI.q('#lk-remote-container'),
-        invite: UI.q('#group-invite-box'), inviteFrom: UI.q('#group-invite-from'),
-        join: UI.q('#group-invite-join'), ignore: UI.q('#group-invite-ignore'),
-        hangup: UI.q('#group-hangup'), mic: UI.q('#group-toggle-mic'), cam: UI.q('#group-toggle-cam'),
+        box: UI.q('#group-call-box'),
+        local: UI.q('#lk-local-box'),
+        remote: UI.q('#lk-remote-container'),
+        status: UI.q('#lk-call-status'),
+        invite: UI.q('#group-invite-box'),
+        inviteFrom: UI.q('#group-invite-from'),
+        inviteKind: UI.q('#group-invite-kind'),
+        inviteIcon: UI.q('#group-invite-icon'),
+        join: UI.q('#group-invite-join'),
+        ignore: UI.q('#group-invite-ignore'),
+        hangup: UI.q('#group-hangup'),
+        mic: UI.q('#group-toggle-mic'),
+        cam: UI.q('#group-toggle-cam'),
+        fs: UI.q('#group-toggle-fs'),
     };
 
-    function handleCallInvite(d) {
-        if (Number(d.from) === Number(me.id)) return;
+    let currentCallSessionId = null;
+    let currentCallIsInitiator = false;
+    let callBusy = false;
+    const dismissedCallIds = new Set();
+    const notifiedCallIds = new Set();
+
+    function applyEqualGrid() {
+        const remote = callUI.remote;
+        if (!remote) return;
+        const count = remote.querySelectorAll('.lk-tile').length;
+        remote.dataset.count = count <= 6 ? String(count) : 'many';
+        if (callUI.status && window.GroupCallE2EE && GroupCallE2EE.active) {
+            callUI.status.textContent = count === 0
+                ? 'در انتظار پیوستن دیگران…'
+                : UI.fa(count + 1) + ' نفر در تماس';
+        }
+    }
+
+    function isCallFullscreen() {
+        if (!callUI.box) return false;
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        return fsEl === callUI.box || callUI.box.classList.contains('lk-fullscreen');
+    }
+
+    function syncFsUI() {
+        if (!callUI.fs) return;
+        const isFs = isCallFullscreen();
+        const span = callUI.fs.querySelector('span');
+        if (span) span.textContent = isFs ? 'خروج' : 'تمام‌صفحه';
+        callUI.fs.title = isFs ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه';
+        callUI.fs.classList.toggle('is-active', isFs);
+        applyEqualGrid();
+    }
+
+    async function exitCallFullscreen() {
+        if (!callUI.box) return;
+        callUI.box.classList.remove('lk-fullscreen');
+        try {
+            if (document.fullscreenElement) await document.exitFullscreen();
+            else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+                document.webkitExitFullscreen();
+            }
+        } catch (e) {}
+        syncFsUI();
+    }
+
+    async function toggleCallFullscreen() {
+        if (!callUI.box) return;
+        if (isCallFullscreen()) {
+            await exitCallFullscreen();
+            return;
+        }
+        try {
+            if (callUI.box.requestFullscreen) {
+                await callUI.box.requestFullscreen();
+            } else if (callUI.box.webkitRequestFullscreen) {
+                callUI.box.webkitRequestFullscreen();
+            } else {
+                callUI.box.classList.add('lk-fullscreen');
+            }
+        } catch (e) {
+            callUI.box.classList.add('lk-fullscreen');
+        }
+        syncFsUI();
+    }
+
+    function syncMediaButtons() {
+        if (!window.GroupCallE2EE) return;
+        const micOn = GroupCallE2EE.isMicEnabled();
+        const camOn = GroupCallE2EE.isCamEnabled();
+        if (callUI.mic) {
+            callUI.mic.classList.toggle('is-off', !micOn);
+            const span = callUI.mic.querySelector('span');
+            if (span) span.textContent = micOn ? 'میکروفون' : 'بی‌صدا';
+            callUI.mic.title = micOn ? 'قطع میکروفون' : 'روشن کردن میکروفون';
+        }
+        if (callUI.cam) {
+            callUI.cam.classList.toggle('is-off', !camOn);
+            const useEl = callUI.cam.querySelector('use');
+            if (useEl) useEl.setAttribute('href', camOn ? '#i-camera' : '#i-video-off');
+            const span = callUI.cam.querySelector('span');
+            if (span) span.textContent = camOn ? 'دوربین' : 'دوربین خاموش';
+            callUI.cam.title = camOn ? 'خاموش کردن دوربین' : 'روشن کردن دوربین';
+        }
+    }
+
+    if (callUI.fs) {
+        callUI.fs.addEventListener('click', () => { toggleCallFullscreen(); });
+    }
+    document.addEventListener('fullscreenchange', syncFsUI);
+    document.addEventListener('webkitfullscreenchange', syncFsUI);
+
+    if (callUI.remote && !callUI.remote.dataset.gridObserved) {
+        callUI.remote.dataset.gridObserved = '1';
+        const obs = new MutationObserver(() => applyEqualGrid());
+        obs.observe(callUI.remote, { childList: true, subtree: false });
+    }
+
+    function hideJoinBanner() {
+        if (callUI.invite) callUI.invite.style.display = 'none';
+    }
+
+    function showJoinBanner(sessionId, initiatorUsername, initiatorId, callKind = 'audio', hasKey = true, force = false) {
+        if (Number(initiatorId) === Number(me.id)) return;
         if (window.GroupCallE2EE && GroupCallE2EE.active) return;
         if (!callUI.invite) return;
-        callUI.inviteFrom.textContent = d.from_username;
-        callUI.invite.dataset.sessionId = d.call_session_id;
+        const sidStr = String(sessionId);
+        if (!force && dismissedCallIds.has(sidStr)) return;
+        if (force) dismissedCallIds.delete(sidStr);
+
+        const isVideo = callKind === 'video';
+        callUI.inviteFrom.textContent = initiatorUsername || 'تماس فعال';
+        if (callUI.inviteKind) {
+            callUI.inviteKind.textContent = hasKey === false
+                ? 'کلید این تماس برای شما ارسال نشده'
+                : (isVideo ? 'در حال تماس تصویری است' : 'در حال تماس صوتی است');
+        }
+        if (callUI.inviteIcon) {
+            const useEl = callUI.inviteIcon.querySelector('use');
+            if (useEl) useEl.setAttribute('href', isVideo ? '#i-camera' : '#i-phone');
+        }
+        if (callUI.join) {
+            callUI.join.disabled = hasKey === false;
+        }
+        callUI.invite.dataset.sessionId = sidStr;
+        callUI.invite.dataset.callKind = isVideo ? 'video' : 'audio';
         callUI.invite.style.display = 'flex';
     }
 
-    async function createCallSession() {
+    async function notifyIncomingCall(d) {
+        const sidStr = String(d.call_session_id || '');
+        if (!sidStr || notifiedCallIds.has(sidStr)) return;
+        notifiedCallIds.add(sidStr);
+
+        const isVideo = d.call_kind === 'video';
+        const label = isVideo ? 'تماس تصویری' : 'تماس صوتی';
+        if (UI.prefs.sounds !== false) UI.ping('recv');
+
+        if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            const title = `${label} از ${d.from_username || ''}`;
+            const body = room.is_group
+                ? `${d.from_username} در گروه «${room.name}» تماس گرفته است`
+                : `${d.from_username} در حال ${label} با شما است`;
+            const targetUrl = `/rooms/${room.id}/?join_call=${sidStr}&call_kind=${isVideo ? 'video' : 'audio'}`;
+            try {
+                const reg = UI.sw && (await UI.sw.reg());
+                if (reg && reg.showNotification) {
+                    await reg.showNotification(title, {
+                        body,
+                        icon: '/static/icons/icon-192.png',
+                        badge: '/static/icons/icon-192.png',
+                        tag: `kheyr-call-${room.id}-${sidStr}`,
+                        requireInteraction: true,
+                        dir: 'rtl',
+                        lang: 'fa',
+                        data: {
+                            type: 'call_invite',
+                            room_id: room.id,
+                            call_session_id: Number(sidStr),
+                            call_kind: isVideo ? 'video' : 'audio',
+                            url: targetUrl,
+                        },
+                        actions: [
+                            { action: 'join', title: 'پیوستن به تماس' },
+                            { action: 'dismiss', title: 'رد کردن' },
+                        ],
+                    });
+                } else {
+                    const n = new Notification(title, {
+                        body,
+                        icon: '/static/icons/icon-192.png',
+                        tag: `kheyr-call-${room.id}-${sidStr}`,
+                        requireInteraction: true,
+                    });
+                    n.onclick = () => {
+                        window.focus();
+                        joinCall(parseInt(sidStr, 10), isVideo, false).catch(() => {});
+                    };
+                }
+            } catch (e) {}
+        }
+    }
+
+    async function syncActiveCallBanner() {
+        if (window.GroupCallE2EE && GroupCallE2EE.active) {
+            hideJoinBanner();
+            return;
+        }
+        try {
+            const d = await UI.getJSON(`/api/room/${room.id}/active-call-session/`);
+            if (d && d.active && d.session && Number(d.session.initiator_id) !== Number(me.id)) {
+                showJoinBanner(
+                    d.session.id,
+                    d.session.initiator_username,
+                    d.session.initiator_id,
+                    d.session.call_kind || 'audio',
+                    d.session.has_key !== false,
+                    false
+                );
+            } else {
+                hideJoinBanner();
+            }
+        } catch (e) {}
+    }
+
+    function handleCallInvite(d) {
+        if (!d || Number(d.from) === Number(me.id)) return;
+        if (window.GroupCallE2EE && GroupCallE2EE.active) return;
+        showJoinBanner(d.call_session_id, d.from_username, d.from, d.call_kind || 'audio', true, true);
+        notifyIncomingCall(d);
+    }
+
+    function handleCallEnded(d) {
+        if (!d) return;
+        const sidStr = String(d.call_session_id || '');
+        dismissedCallIds.delete(sidStr);
+        notifiedCallIds.delete(sidStr);
+        if (callUI.invite && callUI.invite.dataset.sessionId === sidStr) {
+            hideJoinBanner();
+        }
+    }
+
+    async function refreshMemberKeys() {
+        try {
+            await loadMemberNames();
+            const mk = await UI.getJSON(`/api/room/${room.id}/members-public-keys/`);
+            const next = {};
+            for (const [uid, pub] of Object.entries(mk.keys || {})) { if (pub) next[uid] = pub; }
+            if (Object.keys(next).length) {
+                memberKeys = next;
+                await verifyAndPinMemberKeys(memberKeys);
+            }
+        } catch (e) {}
+    }
+
+    async function createCallSession(video) {
+        await refreshMemberKeys();
+        if (!assertKeysTrusted()) {
+            throw new Error('کلید امنیتی یکی از اعضا تغییر کرده؛ ابتدا تأیید کنید');
+        }
+        if (!memberKeys[String(me.id)] && !memberKeys[me.id]) {
+            memberKeys[String(me.id)] = CryptoHelpers.publicKeyToB64(keyPair.publicKey);
+        }
         const aesKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
         const raw = new Uint8Array(await crypto.subtle.exportKey('raw', aesKey));
         const senderPubB64 = CryptoHelpers.publicKeyToB64(keyPair.publicKey);
@@ -1286,47 +1757,177 @@
             };
         }
         const res = await fetch(`/api/room/${room.id}/create-call-session/`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRFToken': UI.csrf() },
-            body: JSON.stringify({ encrypted_keys: encryptedKeys }),
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-CSRFToken': UI.csrf() },
+            body: JSON.stringify({
+                encrypted_keys: encryptedKeys,
+                call_kind: video ? 'video' : 'audio',
+            }),
         });
-        if (!res.ok) throw new Error('تماس برقرار نشد');
+        if (!res.ok) {
+            let errMsg = 'تماس برقرار نشد';
+            try { const err = await res.json(); if (err && err.error) errMsg = err.error; } catch (e) {}
+            throw new Error(errMsg);
+        }
         return res.json();
     }
 
-    async function joinCall(sid, video) {
-        const res = await fetch(`/api/room/${room.id}/livekit-token/${sid}/`, { credentials: 'same-origin' });
-        if (!res.ok) throw new Error('token');
-        const data = await res.json();
-        callUI.box.style.display = 'block';
-        await GroupCallE2EE.join({
-            token: data.token, url: data.url,
-            encryptedKeyObj: data.encrypted_aes_key_for_me,
-            myKeyPair: keyPair, callSessionId: sid, video: !!video,
-            onStateChange: (s) => { if (s === 'idle') callUI.box.style.display = 'none'; },
-        });
+    function resetCallBoxUI() {
+        if (callUI.box) callUI.box.style.display = 'none';
+        if (callUI.status) callUI.status.textContent = '';
+        exitCallFullscreen();
+        currentCallSessionId = null;
+        currentCallIsInitiator = false;
+    }
+
+    async function joinCall(sid, video, isInitiator = false) {
+        if (callBusy) return;
+        callBusy = true;
+        try {
+            const res = await fetch(`/api/room/${room.id}/livekit-token/${sid}/`, { credentials: 'same-origin' });
+            if (!res.ok) {
+                let reason = '';
+                try { const err = await res.json(); reason = err.error || ''; } catch (e) {}
+                if (reason === 'no key for you') {
+                    throw new Error('کلید این تماس برای شما ارسال نشده؛ لطفاً تماس جدید بگیرید');
+                }
+                if (reason === 'livekit_not_configured') {
+                    throw new Error('سرور تماس (LiveKit) پیکربندی نشده است');
+                }
+                if (res.status === 404) {
+                    throw new Error('این تماس دیگر فعال نیست');
+                }
+                throw new Error('دریافت توکن تماس ناموفق بود');
+            }
+            const data = await res.json();
+            hideJoinBanner();
+            currentCallSessionId = sid;
+            currentCallIsInitiator = !!isInitiator;
+            callUI.box.style.display = 'flex';
+            if (callUI.status) callUI.status.textContent = 'در حال اتصال…';
+            applyEqualGrid();
+            syncFsUI();
+
+            await GroupCallE2EE.join({
+                token: data.token,
+                url: data.url,
+                encryptedKeyObj: data.encrypted_aes_key_for_me,
+                myKeyPair: keyPair,
+                callSessionId: sid,
+                video: !!video,
+                onParticipantsChange: () => applyEqualGrid(),
+                onStateChange: (s) => {
+                    if (s === 'connected') {
+                        hideJoinBanner();
+                        syncMediaButtons();
+                        applyEqualGrid();
+                    }
+                    if (s === 'idle') {
+                        resetCallBoxUI();
+                    }
+                },
+            });
+            syncMediaButtons();
+        } catch (err) {
+            resetCallBoxUI();
+            throw err;
+        } finally {
+            callBusy = false;
+        }
     }
 
     async function startCall(video) {
-        const d = await createCallSession();
-        ws.send(JSON.stringify({ type: 'call_group_invite', call_session_id: d.call_session_id }));
-        await joinCall(d.call_session_id, video);
+        if (callBusy || (window.GroupCallE2EE && GroupCallE2EE.active)) return;
+        hideJoinBanner();
+        const d = await createCallSession(video);
+        await joinCall(d.call_session_id, video, true);
+    }
+
+    async function hangupCall() {
+        const sid = currentCallSessionId;
+        const shouldEnd = sid && (!room.is_group || currentCallIsInitiator);
+        hideJoinBanner();
+        if (window.GroupCallE2EE) {
+            await GroupCallE2EE.leave();
+        } else {
+            resetCallBoxUI();
+        }
+        if (shouldEnd) {
+            fetch(`/api/room/${room.id}/end-call-session/${sid}/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': UI.csrf() },
+                credentials: 'same-origin',
+            }).catch(() => {});
+        }
     }
 
     UI.q('#btn-call-group') && UI.q('#btn-call-group').addEventListener('click', () => {
-        startCall(false).catch((e) => UI.toast(e.message, 'err'));
+        startCall(false).catch((e) => UI.toast(e.message || 'برقراری تماس صوتی ناموفق بود', 'err'));
     });
     UI.q('#btn-video-call') && UI.q('#btn-video-call').addEventListener('click', () => {
-        startCall(true).catch((e) => UI.toast(e.message, 'err'));
+        startCall(true).catch((e) => UI.toast(e.message || 'برقراری تماس تصویری ناموفق بود', 'err'));
     });
     callUI.join && callUI.join.addEventListener('click', async () => {
         const sid = callUI.invite.dataset.sessionId;
-        callUI.invite.style.display = 'none';
-        try { await joinCall(parseInt(sid, 10)); } catch (e) { UI.toast('ورود به تماس ناموفق', 'err'); }
+        const kind = callUI.invite.dataset.callKind || 'audio';
+        if (!sid) return;
+        hideJoinBanner();
+        try {
+            await joinCall(parseInt(sid, 10), kind === 'video', false);
+        } catch (e) {
+            console.error('joinCall failed:', e);
+            UI.toast(e.message || 'ورود به تماس ناموفق بود', 'err');
+        }
     });
-    callUI.ignore && callUI.ignore.addEventListener('click', () => { callUI.invite.style.display = 'none'; });
-    callUI.hangup && callUI.hangup.addEventListener('click', () => GroupCallE2EE.leave());
-    callUI.mic && callUI.mic.addEventListener('click', () => GroupCallE2EE.toggleMic());
-    callUI.cam && callUI.cam.addEventListener('click', () => GroupCallE2EE.toggleCam());
+    callUI.ignore && callUI.ignore.addEventListener('click', () => {
+        const sid = callUI.invite && callUI.invite.dataset.sessionId;
+        if (sid) dismissedCallIds.add(String(sid));
+        hideJoinBanner();
+    });
+    callUI.hangup && callUI.hangup.addEventListener('click', () => { hangupCall(); });
+    callUI.mic && callUI.mic.addEventListener('click', async () => {
+        try {
+            await GroupCallE2EE.toggleMic();
+            syncMediaButtons();
+        } catch (e) {
+            UI.toast('تغییر وضعیت میکروفون ناموفق بود', 'err');
+        }
+    });
+    callUI.cam && callUI.cam.addEventListener('click', async () => {
+        try {
+            await GroupCallE2EE.toggleCam();
+            syncMediaButtons();
+        } catch (e) {
+            UI.toast('تغییر وضعیت دوربین ناموفق بود', 'err');
+        }
+    });
+
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', (event) => {
+            const msg = event.data;
+            if (!msg || msg.type !== 'kheyr:join-call') return;
+            if (Number(msg.room_id) !== Number(room.id) || !msg.call_session_id) return;
+            joinCall(parseInt(msg.call_session_id, 10), msg.call_kind === 'video', false)
+                .catch((e) => UI.toast(e.message || 'ورود به تماس ناموفق بود', 'err'));
+        });
+    }
+
+    async function checkAutoJoinFromUrl() {
+        const params = new URLSearchParams(location.search);
+        const rawSid = params.get('join_call');
+        if (!rawSid || !/^\d+$/.test(rawSid)) return;
+        const kind = params.get('call_kind') === 'video' ? 'video' : 'audio';
+        params.delete('join_call');
+        params.delete('call_kind');
+        const nextUrl = location.pathname + (params.toString() ? '?' + params.toString() : '') + location.hash;
+        history.replaceState({}, '', nextUrl);
+        try {
+            await joinCall(parseInt(rawSid, 10), kind === 'video', false);
+        } catch (e) {
+            console.error('auto joinCall failed:', e);
+            UI.toast(e.message || 'ورود به تماس ناموفق بود', 'err');
+        }
+    }
 
     /* ------------------------------------------------------------------
        go
@@ -1335,6 +1936,9 @@
     connect();
     await loadInitial();
     await primeVotes();
+    await syncActiveCallBanner();
+    await checkAutoJoinFromUrl();
+    setInterval(syncActiveCallBanner, 8000);
     scheduleRender();
     paintJump();
     autosize();

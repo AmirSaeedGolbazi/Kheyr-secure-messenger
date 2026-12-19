@@ -1,5 +1,7 @@
 # Kheyr Secure Messenger | پیام‌رسان امن خیر
 
+**Version `2.0.0`** — See [RELEASE_NOTES_2.0.0.md](RELEASE_NOTES_2.0.0.md) | توضیحات انتشار در [RELEASE_NOTES_2.0.0.md](RELEASE_NOTES_2.0.0.md)
+
 **A web-based, end-to-end encrypted messenger built with Django, WebRTC, and LiveKit.**  
 **یک پیام‌رسان تحت وب با رمزنگاری سرتاسری (End-to-End)، ساخته‌شده با Django، WebRTC و LiveKit.**
 
@@ -9,44 +11,48 @@
 
 ### Overview
 
-**Kheyr** is a self-hosted, privacy-first messenger. Messages, files, and voice/video calls are designed to be encrypted end-to-end in the browser. The server administrator or host should not be able to read message content, even with database access.
+**Kheyr** is a self-hosted, privacy-first messenger. Messages, file contents, filenames, and voice/video calls are encrypted end-to-end in the browser before transmission. Neither the Django admin nor a read-only database dump can read message content or real filenames.
 
 ### Features
 
-- End-to-end encryption for text messages (NaCl Box: X25519 + XSalsa20-Poly1305)
-- Encrypted file sharing for images, videos, and documents
-- Group voice/video calls with LiveKit and E2EE
-- Group chats and private chats
-- Registration with a username, primary password, and duress password
-- Admin approval for new accounts
-- **Duress password:** wipes messages and files for all users; the messenger and user accounts remain
-- Automatic lock after 10 minutes of inactivity
-- Automatic logout when the browser closes
-- SHA-256 code-integrity check to detect tampering
-- Progressive Web App (PWA) support / Add to Home Screen
-- Automatic dark mode based on system settings
-- Responsive layout for mobile and desktop
+- End-to-end encryption for text messages (NaCl Box: X25519 + XSalsa20-Poly1305 + AES-GCM 256)
+- Encrypted file sharing (images, videos, audio, voice notes, documents) with **E2EE-encrypted filenames** sealed inside `meta_enc` (only generic placeholders like `file.enc` are sent to the server)
+- Group and private voice/video calls with **self-hosted `livekit-client@2.5.7`** and frame-level E2EE:
+  - Responsive fullscreen video grid with equal participant tiles and mirrored local PiP preview (native Fullscreen API + WebKit + CSS fallback)
+  - Real-time incoming call alerts via `/ws/notify/` and **Web Push call notifications** with Join / Dismiss actions and auto-join deep links
+  - Persisted `call_kind` (`audio` / `video`), automatic member key refresh before call creation, late-joiner track attachment, and proper session termination (`call_ended`)
+- **TOFU Key Pinning & Safety Numbers:** Member public keys are pinned locally in IndexedDB; if a key changes on the server, sending messages, uploading files, voting, and starting calls are **blocked** until the user inspects the old vs. new SHA-256 fingerprint and explicitly approves the change
+- Group chats, private chats, Saved Messages, replies, pins, reactions, polls, music player with client-side tag parsing, and image gallery lightbox
+- Registration with username, primary password, and **per-user duress password**
+- **Per-User Duress Password:** Wipes only the duress user's messages, uploaded files, profile photos, push subscriptions, room memberships, and cryptographic keys—leaving other users' data intact
+- Admin approval for new accounts (without admin password-reset or public-key modification capability)
+- Rate limiting on login, registration, and public-key updates
+- Cryptographic proof-of-possession signature verification on public-key updates
+- Automatic lock after inactivity, immediate clearing of raw passwords from `sessionStorage`, and session expiry on browser close
+- Fail-closed **SHA-256 `CodeIntegrity` verification** covering 19 client JS and Service Worker files (including the self-hosted `livekit-client.umd.min.js`)
+- Progressive Web App (PWA) with RTL Persian UI, dark/light themes, and customizable glassmorphism settings
 
-### Cryptography
+### Cryptography & Security Hardening
 
-| Data | Method |
+| Layer | Mechanism |
 |---|---|
-| Primary / duress password | PBKDF2-SHA256 (120,000 iterations) |
-| Private-key derivation | PBKDF2-SHA256 (200,000 iterations) from password + salt |
-| User key pair | NaCl Box (X25519), derived deterministically from the password |
-| Message / file encryption | AES-GCM 256 |
-| AES key exchange | NaCl Box (X25519 + XSalsa20-Poly1305) |
-| Voice / video calls | WebRTC (DTLS-SRTP) + LiveKit E2EE |
+| Primary / duress auth hash | PBKDF2-SHA256 (120,000 iterations, client-side) + Django password hasher server-side |
+| Private-key derivation | PBKDF2-SHA256 (200,000 iterations) from password + per-user random salt + username |
+| User key pair | NaCl Box (X25519), derived deterministically in browser; never sent to server |
+| Public-key rotation | Requires proof-of-possession box over timestamped challenge |
+| Key verification | Local TOFU pinning in `KeyDB` + SHA-256 Safety Numbers in Room Info & change-alert modal |
+| Message / file / filename encryption | AES-GCM 256 with unique 96-bit IV; real filenames sealed inside E2EE `meta_enc` |
+| AES key exchange | NaCl Box (X25519 + XSalsa20-Poly1305) per recipient |
+| Voice / video calls | WebRTC (DTLS-SRTP) + self-hosted LiveKit Insertable Streams E2EE |
+| Integrity verification | SHA-256 manifest verification across 19 JS/SW files (fail-closed) |
 
-> **Important:** The user's private key is not stored on the server. It is derived from the password and kept in the browser's IndexedDB. The README describes it as being cleared when the browser closes or after 10 minutes of inactivity.
-
-If a user forgets their primary password, previous messages become permanently unreadable. The administrator and host cannot recover them.
+> **Important:** The user's private key is never stored on the server. The raw password is cleared from `sessionStorage` immediately after key derivation. If a user forgets their primary password, previous messages become permanently unreadable.
 
 ### Prerequisites
 
 - Python 3.10+
 - Git
-- Optional: Docker or a LiveKit server for group calls
+- Optional: LiveKit server for voice/video calls
 
 ### Installation
 
@@ -54,6 +60,7 @@ If a user forgets their primary password, previous messages become permanently u
 
 ```bash
 git clone https://github.com/AmirSaeedGolbazi/Kheyr-secure-messenger
+cd Kheyr-secure-messenger
 ```
 
 #### 2. Create and activate a virtual environment
@@ -77,176 +84,95 @@ source venv/bin/activate
 #### 3. Install dependencies
 
 ```bash
-pip install django channels daphne django-pwa pillow
+pip install django channels daphne django-pwa pillow cryptography
 ```
 
-#### 4. Download TweetNaCl
+#### 4. Configure environment variables
 
-**Windows (PowerShell):**
+Copy `kheyr_messenger/.env.example` to `kheyr_messenger/.env` and fill in your values:
 
-```powershell
-Invoke-WebRequest -Uri "https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js" -OutFile "static\js\tweetnacl.min.js"
+```env
+DJANGO_SECRET_KEY=replace-with-a-long-random-secret-key
+DJANGO_DEBUG=False
+DJANGO_ALLOWED_HOSTS=yourdomain.com,127.0.0.1,localhost
+DJANGO_SECURE_SSL=True
+DJANGO_CSRF_TRUSTED_ORIGINS=https://yourdomain.com
+
+LIVEKIT_API_KEY=your-livekit-api-key
+LIVEKIT_API_SECRET=replace-with-a-strong-livekit-secret
+LIVEKIT_URL=wss://livekit.yourdomain.com
 ```
 
-**macOS / Linux:**
+> Both `tweetnacl.min.js` and `livekit-client.umd.min.js` (v2.5.7) are already vendored under `kheyr_messenger/static/js/`—no external CDN is required.
+
+#### 5. Run migrations, create an admin user, generate VAPID keys, and build integrity hashes
 
 ```bash
-curl -o static/js/tweetnacl.min.js https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js
-```
-
-#### 5. Run migrations and create an admin user
-
-```bash
-python manage.py makemigrations accounts
-python manage.py makemigrations chat
+cd kheyr_messenger
 python manage.py migrate
 python manage.py createsuperuser
+python manage.py set_app_password <admin_username>
+python manage.py make_vapid_keys
 python manage.py build_integrity
 ```
 
-#### 6. (Optional) Set up LiveKit for group calls
+#### 6. (Optional) Start LiveKit for voice/video calls
 
-Download the appropriate `livekit-server` release for your operating system from the [LiveKit GitHub Releases page](https://github.com/livekit/livekit/releases), then extract it into the `livekit/` directory.
-
-**Start LiveKit:**
+Download `livekit-server` from the [LiveKit GitHub Releases page](https://github.com/livekit/livekit/releases) into `livekit/`:
 
 ```bash
 cd livekit
-```
-
-Windows:
-
-```powershell
-.\livekit-server.exe --dev
-```
-
-Linux / macOS:
-
-```bash
 ./livekit-server --dev
 ```
 
-By default, LiveKit listens on `http://127.0.0.1:7880`.
-
-### Running the application
-
-Run LiveKit in one terminal (if using group calls):
+### Running the Application
 
 ```bash
-cd livekit
-```
-
-Windows:
-
-```powershell
-.\livekit-server.exe --dev
-```
-
-Linux / macOS:
-
-```bash
-./livekit-server --dev
-```
-
-Run Django in a second terminal from the `kheyr_messenger/` directory:
-
-```bash
+cd kheyr_messenger
 python manage.py runserver 3233
 ```
 
 Open [http://127.0.0.1:3233/](http://127.0.0.1:3233/) in your browser.
 
-### Usage
+### Upgrading to 2.0.0
 
-#### Registration
+```bash
+cd kheyr_messenger
+python manage.py migrate
+python manage.py build_integrity
+```
 
-1. Go to `/accounts/register/`.
-2. Enter a username, primary password, and duress password.
-3. Wait for admin approval.
+After deploying, ask users to hard-refresh once so Service Worker `kheyr-v6` and the updated local scripts activate.
 
-#### Admin approval
-
-1. Sign in at `/admin/`.
-2. Open **Accounts → Custom users**.
-3. Select a user, enable **Active**, and save.
-4. Alternatively, use **Action → Activate selected users** to approve multiple accounts.
-
-Administrators cannot change users' passwords. This is intentional.
-
-#### Chatting
-
-- **Create a group:** Go to `/rooms/` and select **+ New group**.
-- **Private chat:** Go to `/rooms/` and select a username.
-
-#### Calling
-
-1. Open a group page and click **Call**.
-2. Online members receive an invitation and can join.
-3. Calls support two or more participants.
-
-#### Duress password
+### Duress Password Behavior
 
 1. Go to `/accounts/login/`.
-2. Enter the duress password instead of the primary password.
-3. Messages and files belonging to all users are wiped; the messenger and user accounts remain.
+2. Enter your **duress password** instead of your primary password.
+3. **Scoped Wipe:** Only your own sent messages, uploaded encrypted files, profile photos, push subscriptions, room memberships, and cryptographic keys (`public_key`, `crypto_salt`) are wiped, and your key material is removed from other users' message key envelopes. Other users and their conversations remain unaffected.
 
-### Security model
+### Security Model
 
-#### What is protected?
+#### Protected Threats
 
 | Threat | Protection |
 |---|---|
-| Administrator inspects the database | The database contains ciphertext and public keys; private keys are not stored on the server. |
-| Administrator resets a user's password | A new private key is generated, making previous messages unreadable. |
-| Host has database access | Same protection as for an administrator with database access. |
-| Someone gains physical access to a device | Automatic lock and logout when the browser closes. |
-| Code tampering | SHA-256 integrity check. |
+| Database / media inspection by admin or host | Only ciphertext, random IVs, generic file placeholders (`*.enc`), and public keys are stored; private keys never leave the browser. |
+| Silent public-key substitution (MITM) | Local TOFU pinning detects key changes, blocks sending/calling, and requires explicit Safety Number confirmation. |
+| Compromised third-party CDN | `livekit-client@2.5.7` and `tweetnacl` are self-hosted and included in `CodeIntegrity`. |
+| Unauthorized public-key replacement | Updating `public_key` requires cryptographic proof-of-possession and is rate-limited. |
+| Coerced device unlock (Duress) | Entering the duress password wipes only the coerced user's traces, keys, and envelopes. |
+| Brute-force login / registration spam | IP + account rate limiting on login, registration, and key update endpoints. |
+| Physical access after idle | Automatic key lock after inactivity and immediate erasure of raw passwords from `sessionStorage`. |
+| Partial script tampering | Fail-closed SHA-256 `CodeIntegrity` verification across 19 JS/SW files on boot. |
 
-#### What is not protected?
+#### Inherent Web Limitations
 
 | Threat | Limitation |
 |---|---|
-| Host with SSH access modifies the code | The application code is served by the host; a web app cannot fully prevent server-side code tampering. |
-| MITM attack on HTTPS using a forged certificate | The original README identifies HSTS and certificate pinning as production considerations. |
-| User discloses their password | The user is responsible for keeping credentials secret. |
-
-A native Android/iOS app whose code is not served by the host could address some of the limitations above. This project is web-based, so server-delivered code remains an inherent limitation.
-
-### Production deployment
-
-Before deploying to a real host:
-
-- Set `DEBUG = False` in `settings.py`.
-- Set `ALLOWED_HOSTS` to your real domain.
-- Enable HTTPS with Let's Encrypt using Caddy or Nginx.
-- Use `channels_redis` instead of `InMemoryChannelLayer` if Daphne may run multiple processes.
-- Load `SECRET_KEY` and `LIVEKIT_API_SECRET` from environment variables (for example, a `.env` file) rather than hard-coding them.
-- Run the application under `systemd` or `supervisor` for reliability.
-
-### Project structure
-
-```text
-kheyr/
-├── kheyr_messenger/
-│   ├── accounts/          # User management and authentication
-│   ├── chat/              # Messenger, groups, files, calls
-│   ├── kheyr_project/     # Django settings
-│   ├── static/
-│   │   ├── css/
-│   │   └── js/            # crypto.js, chat.js, livekit_e2ee.js, ...
-│   ├── templates/
-│   └── manage.py
-├── livekit/               # LiveKit server
-└── .gitignore
-```
-
-### Credits
-
-- [Django](https://www.djangoproject.com/)
-- [Django Channels](https://channels.readthedocs.io/)
-- [LiveKit](https://livekit.io/)
-- [TweetNaCl.js](https://github.com/dchest/tweetnacl-js)
-- [Web Crypto API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API)
+| Malicious host with cPanel / SSH + DB write access | In a browser-served web app, an attacker who controls the server filesystem and DB can modify JS files and regenerate `CodeIntegrity` hashes together. Complete resistance against a malicious server requires a separately distributed, signed client app or browser extension. |
+| Offline password guessing after DB dump | Deterministic `PBKDF2-SHA256` derivation means strong user passwords remain essential; there is no Double Ratchet / Forward Secrecy yet. |
+| Server-side metadata | Room names, membership, timestamps, message counts, file sizes, emoji reactions, and profile photos remain visible to the server. |
+| Forged TLS certificate MITM | Always deploy behind HTTPS with HSTS enabled (`DJANGO_SECURE_SSL=True`). |
 
 ---
 
@@ -254,241 +180,100 @@ kheyr/
 
 ### معرفی
 
-**خیر** یک پیام‌رسان خودمیزبان با تمرکز بر حریم خصوصی است. طبق طراحی پروژه، پیام‌ها، فایل‌ها و تماس‌های صوتی و تصویری در مرورگر به‌صورت سرتاسری (End-to-End) رمزنگاری می‌شوند. مدیر یا میزبان سرور نباید بتواند محتوای پیام‌ها را بخواند؛ حتی اگر به پایگاه داده دسترسی داشته باشد.
+**خیر** یک پیام‌رسان خودمیزبان با تمرکز بر حریم خصوصی است. پیام‌ها، محتوای فایل‌ها، **نام واقعی فایل‌ها** و تماس‌های صوتی و تصویری پیش از ارسال در مرورگر به‌صورت سرتاسری (End-to-End) رمزنگاری می‌شوند؛ به‌طوری که ادمین جنگو یا دامپ خواندنی پایگاه داده قادر به خواندن محتوا نیست.
 
 ### امکانات
 
-- رمزنگاری سرتاسری پیام‌های متنی (NaCl Box: X25519 + XSalsa20-Poly1305)
-- اشتراک‌گذاری رمزنگاری‌شده‌ی فایل‌ها، از جمله عکس، ویدیو و سند
-- تماس صوتی و تصویری گروهی با LiveKit و E2EE
-- گفت‌وگوهای گروهی و خصوصی
-- ثبت‌نام با نام کاربری، رمز اصلی و رمز اضطراری (Duress)
-- تأیید حساب‌های جدید توسط مدیر
-- **رمز اضطراری:** پاک‌کردن پیام‌ها و فایل‌های تمام کاربران؛ خود پیام‌رسان و حساب‌ها باقی می‌مانند
-- قفل خودکار پس از ۱۰ دقیقه بی‌فعالیتی
-- خروج خودکار هنگام بستن مرورگر
-- بررسی یکپارچگی کد با SHA-256 برای تشخیص دست‌کاری
-- پشتیبانی از PWA و افزودن به صفحه‌ی اصلی
-- حالت تاریک خودکار بر اساس تنظیمات سیستم
-- طراحی واکنش‌گرا برای موبایل و دسکتاپ
+- رمزنگاری سرتاسری پیام‌های متنی (NaCl Box: X25519 + XSalsa20-Poly1305 + AES-GCM 256)
+- اشتراک‌گذاری رمزنگاری‌شده فایل‌ها (عکس، ویدیو، صوت، موسیقی و سند) همراه با **رمزنگاری نام واقعی فایل** داخل `meta_enc` (فقط نام جایگزین مثل `file.enc` روی سرور ذخیره می‌شود)
+- تماس صوتی و تصویری گروهی و خصوصی با **`livekit-client@2.5.7` خودمیزبان (بدون CDN خارجی)** و رمزنگاری E2EE:
+  - حالت تمام‌صفحه استاندارد و سازگار با موبایل و دسکتاپ با تقسیم مساوی تصویر شرکت‌کنندگان و PiP آینه‌ای
+  - اعلان لحظه‌ای تماس ورودی از طریق `/ws/notify/` و **Web Push تماس** با دکمه‌های «پیوستن» و «رد کردن» و ورود خودکار از لینک اعلان
+  - ذخیره نوع تماس (`audio` / `video`)، تازه‌سازی خودکار کلید اعضا پیش از شروع تماس، پشتیبانی از پیوستن با تأخیر و پایان واقعی تماس (`call_ended`)
+- **پین کردن کلید عمومی (TOFU) و کدهای امنیتی (Safety Numbers):** کلید عمومی هر مخاطب در `KeyDB` ذخیره می‌شود؛ اگر کلید کسی روی سرور تغییر کند، ارسال پیام، فایل، رأی و شروع تماس **مسدود** می‌شود تا کاربر اثر انگشت `SHA-256` قبلی و جدید را بررسی و تأیید کند
+- گفتگوهای گروهی، خصوصی، پیام‌های ذخیره‌شده، پاسخ، پین، واکنش، نظرسنجی، پخش‌کننده موسیقی و گالری تصاویر
+- **رمز اضطراری اختصاصی کاربر:** با ورود با رمز دوم، **فقط آثار، پیام‌ها، فایل‌ها، عکس‌های پروفایل، اشتراک‌های پوش، عضویت‌ها و کلیدهای همان کاربر** پاک می‌شود و داده‌های سایر کاربران دست‌نخورده می‌ماند
+- تأیید حساب‌های جدید توسط مدیر (بدون امکان تغییر رمز یا کلید عمومی کاربران در ادمین)
+- محدودیت نرخ درخواست (Rate Limiting) برای ورود، ثبت‌نام و تغییر کلید
+- اثبات مالکیت کلید خصوصی (proof-of-possession) هنگام تغییر کلید عمومی
+- قفل خودکار پس از بی‌فعالیتی، پاک‌سازی فوری رمز خام از `sessionStorage` و انقضای نشست هنگام بستن مرورگر
+- بررسی یکپارچگی کد با `SHA-256` برای **۱۹ فایل JS و Service Worker** به‌صورت سخت‌گیرانه (Fail-Closed)
+- پشتیبانی کامل از PWA، تم تاریک/روشن و طراحی راست‌به‌چپ فارسی
 
-### رمزنگاری
+### رمزنگاری و بهبودهای امنیتی
 
-| داده | روش |
+| لایه | سازوکار |
 |---|---|
-| رمز اصلی / اضطراری | PBKDF2-SHA256 با ۱۲۰٬۰۰۰ تکرار |
-| مشتق‌سازی کلید خصوصی | PBKDF2-SHA256 با ۲۰۰٬۰۰۰ تکرار از رمز و salt |
-| جفت‌کلید کاربر | NaCl Box (X25519)، مشتق‌شده به‌صورت قطعی از رمز عبور |
-| رمزنگاری پیام / فایل | AES-GCM 256 |
-| تبادل کلید AES | NaCl Box (X25519 + XSalsa20-Poly1305) |
-| تماس صوتی / تصویری | WebRTC (DTLS-SRTP) + LiveKit E2EE |
+| هش احراز هویت (اصلی / اضطراری) | PBKDF2-SHA256 با ۱۲۰٬۰۰۰ تکرار در مرورگر + هش امن سمت سرور |
+| مشتق‌سازی کلید خصوصی | PBKDF2-SHA256 با ۲۰۰٬۰۰۰ تکرار از رمز عبور + salt یکتای کاربر + نام کاربری |
+| جفت‌کلید کاربر | NaCl Box (X25519)؛ تولید در مرورگر و عدم ذخیره روی سرور |
+| تغییر کلید عمومی | نیازمند اثبات مالکیت کلید خصوصی با چالش زمان‌دار |
+| اعتبارسنجی کلید اعضا | TOFU Key Pinning در `KeyDB` + مقایسه Safety Numbers (`SHA-256`) |
+| رمزنگاری پیام، فایل و نام فایل | AES-GCM 256 با IV تصادفی ۹۶ بیتی؛ نام واقعی فایل داخل `meta_enc` |
+| تبادل کلید AES | NaCl Box (X25519 + XSalsa20-Poly1305) مجزا برای هر عضو اتاق |
+| تماس صوتی و تصویری | WebRTC (DTLS-SRTP) + LiveKit خودمیزبان با E2EE |
+| بررسی یکپارچگی کد | تطبیق هش SHA-256 برای ۱۹ فایل JS و `sw.js` (Fail-Closed) |
 
-> **نکته‌ی مهم:** کلید خصوصی کاربر روی سرور ذخیره نمی‌شود؛ از رمز عبور مشتق شده و در IndexedDB مرورگر نگه‌داری می‌شود. طبق توضیح پروژه، این کلید با بستن مرورگر یا پس از ۱۰ دقیقه بی‌فعالیتی پاک می‌شود.
+### نصب و راه‌اندازی
 
-اگر کاربر رمز اصلی خود را فراموش کند، پیام‌های قبلی برای همیشه ناخوانا می‌شوند و مدیر یا میزبان نمی‌تواند آن‌ها را بازیابی کند.
-
-### پیش‌نیازها
-
-- Python نسخه‌ی 3.10 یا بالاتر
-- Git
-- اختیاری: Docker یا سرور LiveKit برای تماس‌های گروهی
-
-### نصب
-
-#### ۱. دریافت مخزن پروژه
+#### ۱. دریافت مخزن
 
 ```bash
 git clone https://github.com/AmirSaeedGolbazi/Kheyr-secure-messenger
+cd Kheyr-secure-messenger
 ```
 
-#### ۲. ساخت و فعال‌سازی محیط مجازی
+#### ۲. ساخت محیط مجازی و نصب وابستگی‌ها
 
 ```bash
 python -m venv venv
+source venv/bin/activate  # در ویندوز: venv\Scripts\activate
+pip install django channels daphne django-pwa pillow cryptography
 ```
 
-**ویندوز (PowerShell):**
+#### ۳. تنظیم متغیرهای محیطی
 
-```powershell
-venv\Scripts\activate
-```
+فایل `kheyr_messenger/.env.example` را با نام `kheyr_messenger/.env` کپی و مقادیر واقعی را تنظیم کنید.
 
-**لینوکس / macOS:**
+> کتابخانه‌های `tweetnacl.min.js` و `livekit-client.umd.min.js` (نسخه `2.5.7`) به‌صورت محلی در `kheyr_messenger/static/js/` قرار دارند و نیازی به دانلود از CDN نیست.
+
+#### ۴. اجرای migrationها، ساخت مدیر، تولید کلید VAPID و هش یکپارچگی
 
 ```bash
-source venv/bin/activate
-```
-
-#### ۳. نصب وابستگی‌ها
-
-```bash
-pip install django channels daphne django-pwa pillow
-```
-
-#### ۴. دریافت TweetNaCl
-
-**ویندوز (PowerShell):**
-
-```powershell
-Invoke-WebRequest -Uri "https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js" -OutFile "static\js\tweetnacl.min.js"
-```
-
-**لینوکس / macOS:**
-
-```bash
-curl -o static/js/tweetnacl.min.js https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js
-```
-
-#### ۵. اجرای migrationها و ساخت حساب مدیر
-
-```bash
-python manage.py makemigrations accounts
-python manage.py makemigrations chat
+cd kheyr_messenger
 python manage.py migrate
 python manage.py createsuperuser
+python manage.py set_app_password <admin_username>
+python manage.py make_vapid_keys
 python manage.py build_integrity
 ```
 
-#### ۶. (اختیاری) راه‌اندازی LiveKit برای تماس گروهی
-
-نسخه‌ی مناسب سیستم‌عامل خود را از [صفحه‌ی انتشارهای LiveKit در GitHub](https://github.com/livekit/livekit/releases) دریافت و در پوشه‌ی `livekit/` استخراج کنید.
-
-**اجرای LiveKit:**
-
-```bash
-cd livekit
-```
-
-ویندوز:
-
-```powershell
-.\livekit-server.exe --dev
-```
-
-لینوکس / macOS:
-
-```bash
-./livekit-server --dev
-```
-
-به‌صورت پیش‌فرض، LiveKit روی نشانی `http://127.0.0.1:7880` گوش می‌دهد.
-
-### اجرای برنامه
-
-اگر از تماس گروهی استفاده می‌کنید، LiveKit را در یک ترمینال اجرا کنید:
-
-```bash
-cd livekit
-```
-
-ویندوز:
-
-```powershell
-.\livekit-server.exe --dev
-```
-
-لینوکس / macOS:
-
-```bash
-./livekit-server --dev
-```
-
-سپس در ترمینال دوم، از پوشه‌ی `kheyr_messenger/`، جنگو را اجرا کنید:
+#### ۵. اجرای سرور
 
 ```bash
 python manage.py runserver 3233
 ```
 
-نشانی [http://127.0.0.1:3233/](http://127.0.0.1:3233/) را در مرورگر باز کنید.
+### ارتقا به نسخه `2.0.0`
 
-### راهنمای استفاده
-
-#### ثبت‌نام
-
-۱. به مسیر `/accounts/register/` بروید.  
-۲. نام کاربری، رمز اصلی و رمز اضطراری را وارد کنید.  
-۳. منتظر تأیید مدیر بمانید.
-
-#### تأیید حساب توسط مدیر
-
-۱. با حساب مدیر وارد `/admin/` شوید.  
-۲. بخش **Accounts → Custom users** را باز کنید.  
-۳. کاربر را انتخاب کنید، گزینه‌ی **Active** را فعال کنید و ذخیره کنید.  
-۴. برای تأیید چند حساب، از گزینه‌ی **Action → Activate selected users** استفاده کنید.
-
-مدیر نمی‌تواند رمز عبور کاربران را تغییر دهد؛ این موضوع عمدی است.
-
-#### گفت‌وگو
-
-- **ساخت گروه:** به `/rooms/` بروید و گزینه‌ی **+ New group** را انتخاب کنید.
-- **گفت‌وگوی خصوصی:** در `/rooms/` روی نام کاربر کلیک کنید.
-
-#### تماس
-
-۱. صفحه‌ی یک گروه را باز کنید و روی **Call** بزنید.  
-۲. اعضای آنلاین دعوت‌نامه دریافت می‌کنند و می‌توانند وارد تماس شوند.  
-۳. تماس از دو شرکت‌کننده به بالا پشتیبانی می‌کند.
-
-#### رمز اضطراری (Duress)
-
-۱. به مسیر `/accounts/login/` بروید.  
-۲. به‌جای رمز اصلی، رمز اضطراری را وارد کنید.  
-۳. پیام‌ها و فایل‌های تمام کاربران پاک می‌شوند؛ پیام‌رسان و حساب‌های کاربری باقی می‌مانند.
-
-### مدل امنیتی
-
-#### مواردی که محافظت می‌شوند
-
-| تهدید | سازوکار محافظت |
-|---|---|
-| مشاهده‌ی پایگاه داده توسط مدیر | پایگاه داده شامل متن رمز‌شده و کلیدهای عمومی است؛ کلید خصوصی روی سرور ذخیره نمی‌شود. |
-| بازنشانی رمز کاربر توسط مدیر | کلید خصوصی جدیدی ساخته می‌شود و پیام‌های قبلی ناخوانا می‌شوند. |
-| دسترسی میزبان به پایگاه داده | همان محدودیت‌ها و محافظت‌های مربوط به دسترسی مدیر برقرار است. |
-| دسترسی فیزیکی به دستگاه | قفل خودکار و خروج هنگام بسته‌شدن مرورگر. |
-| دست‌کاری کد | بررسی یکپارچگی با SHA-256. |
-
-#### مواردی که محافظت نمی‌شوند
-
-| تهدید | محدودیت |
-|---|---|
-| تغییر کد توسط میزبان دارای دسترسی SSH | کد برنامه از سرور ارائه می‌شود؛ یک برنامه‌ی وب نمی‌تواند به‌طور کامل جلوی دست‌کاری کد در سمت سرور را بگیرد. |
-| حمله‌ی MITM روی HTTPS با گواهی جعلی | در README اصلی، HSTS و Certificate Pinning به‌عنوان ملاحظات محیط عملیاتی مطرح شده‌اند. |
-| افشای رمز عبور توسط کاربر | حفاظت از اطلاعات ورود بر عهده‌ی کاربر است. |
-
-استفاده از برنامه‌ی بومی Android یا iOS که کد آن از سرور میزبان ارائه نشود، می‌تواند بخشی از محدودیت‌های بالا را کاهش دهد. چون این پروژه مبتنی بر وب است، ارائه‌ی کد از سمت سرور همچنان یک محدودیت ذاتی محسوب می‌شود.
-
-### استقرار روی سرور عملیاتی (Production)
-
-پیش از استقرار روی سرور واقعی:
-
-- مقدار `DEBUG = False` را در `settings.py` تنظیم کنید.
-- مقدار `ALLOWED_HOSTS` را با دامنه‌ی واقعی جایگزین کنید.
-- HTTPS را با Let's Encrypt و از طریق Caddy یا Nginx فعال کنید.
-- اگر Daphne ممکن است چند فرایند اجرا کند، به‌جای `InMemoryChannelLayer` از `channels_redis` استفاده کنید.
-- مقادیر `SECRET_KEY` و `LIVEKIT_API_SECRET` را از متغیرهای محیطی (برای مثال فایل `.env`) بخوانید و مستقیماً در کد قرار ندهید.
-- برای اجرای پایدار، از `systemd` یا `supervisor` استفاده کنید.
-
-### ساختار پروژه
-
-```text
-kheyr/
-├── kheyr_messenger/
-│   ├── accounts/          # مدیریت کاربران و احراز هویت
-│   ├── chat/              # پیام‌رسان، گروه‌ها، فایل‌ها و تماس‌ها
-│   ├── kheyr_project/     # تنظیمات Django
-│   ├── static/
-│   │   ├── css/
-│   │   └── js/            # crypto.js، chat.js، livekit_e2ee.js و ...
-│   ├── templates/
-│   └── manage.py
-├── livekit/               # سرور LiveKit
-└── .gitignore
+```bash
+cd kheyr_messenger
+python manage.py migrate
+python manage.py build_integrity
 ```
 
-### منابع و اعتبارها
+پس از استقرار، کاربران یک بار صفحه را Hard Refresh کنند تا سرویس‌ورکر `kheyr-v6` و فایل‌های جدید فعال شوند.
 
-- [Django](https://www.djangoproject.com/)
-- [Django Channels](https://channels.readthedocs.io/)
-- [LiveKit](https://livekit.io/)
-- [TweetNaCl.js](https://github.com/dchest/tweetnacl-js)
-- [Web Crypto API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API)
+### محدودیت‌های ذاتی وب در برابر دسترسی cPanel
+
+اگر هکر هم‌زمان دسترسی **نوشتن کامل روی سرور (cPanel / SSH)** و دیتابیس را داشته باشد، چون جاوااسکریپت هر بار از همان سرور بارگذاری می‌شود، می‌تواند فایل‌های JS و هش‌های `CodeIntegrity` داخل دیتابیس را با هم تغییر دهد. این نسخه در برابر ادمین جنگو، دامپ DB، نشت نام فایل‌ها، CDN آلوده و جایگزینی خاموش کلید عمومی (MITM) محافظت می‌کند؛ برای مصونیت کامل در برابر سرور مخرب، کلاینت باید به‌صورت اپلیکیشن مستقل امضاشده (یا افزونه مرورگر) توزیع شود.
+
+### عملکرد رمز اضطراری (Duress Password)
+
+۱. در صفحه‌ی ورود (`/accounts/login/`) به‌جای رمز اصلی، **رمز اضطراری** را وارد کنید.  
+۲. سیستم به‌صورت خودکار و اختصاصی **فقط داده‌های همان کاربر** را پاک می‌کند:
+- حذف پیام‌ها و فایل‌های ارسال‌شده توسط آن کاربر از سرور و دیسک
+- حذف کلید رمزگشایی آن کاربر از پاکت پیام‌های قبلی
+- حذف عکس‌های پروفایل، اشتراک‌های پوش و خروج از گروه‌ها و چت‌ها
+- چرخش `crypto_salt` و پاک‌سازی `public_key` کاربر
+- اطلاعات سایر کاربران بدون تغییر باقی می‌ماند.

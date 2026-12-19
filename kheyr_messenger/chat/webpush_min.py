@@ -1,8 +1,3 @@
-"""Minimal Web Push (RFC 8291 VAPID + RFC 8188 aes128gcm).
-
-Implemented with `cryptography` and urllib only — the pywebpush stack
-(its C-backed aiohttp wheel among others) was not installable here.
-"""
 import base64
 import hashlib
 import hmac
@@ -61,8 +56,6 @@ def _vapid_auth_header(private_pem, public_b64, aud):
 
 def send_push(subscription_endpoint, subscription_keys, payload_json,
               vapid_private_pem, vapid_public_b64, ttl=120):
-    """Encrypt + POST a push message. Raises urllib.error.HTTPError on failure;
-    status 404/410 means the subscription is dead and should be dropped."""
     keys = (subscription_keys or {}).get('keys') or subscription_keys or {}
     ua_pub = base64.urlsafe_b64decode(keys['p256dh'] + '=' * (-len(keys['p256dh']) % 4))
     auth = base64.urlsafe_b64decode(keys['auth'] + '=' * (-len(keys['auth']) % 4))

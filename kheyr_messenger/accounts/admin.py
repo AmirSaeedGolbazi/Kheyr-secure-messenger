@@ -29,7 +29,7 @@ class NoPasswordChangeUserAdmin(UserAdmin):
             'fields': ('is_active', 'is_staff', 'is_superuser', 'groups', 'user_permissions'),
         }),
         ('تاریخ‌های مهم', {'fields': ('last_login', 'date_joined')}),
-        ('امنیت پیشرفته', {'fields': ('duress_password', 'public_key', 'crypto_salt')}),
+        ('امنیت پیشرفته', {'fields': ('public_key', 'crypto_salt')}),
     )
 
     add_fieldsets = (
@@ -41,14 +41,16 @@ class NoPasswordChangeUserAdmin(UserAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         ro = list(super().get_readonly_fields(request, obj))
-        if 'password' not in ro:
-            ro.append('password')
+        for f in ('password', 'public_key', 'crypto_salt'):
+            if f not in ro:
+                ro.append(f)
         return ro
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
-        if 'password' in form.base_fields:
-            del form.base_fields['password']
+        for f in ('password', 'duress_password'):
+            if f in form.base_fields:
+                del form.base_fields[f]
         return form
 
     def user_change_password(self, request, id, form_url=''):

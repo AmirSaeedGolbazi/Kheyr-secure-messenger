@@ -1,5 +1,5 @@
 /* ============================================================
-   Rooms list — live previews, unread badges, filters, search
+   Rooms list — live previews, unread badges, clean call alerts
    ============================================================ */
 (function () {
     'use strict';
@@ -14,6 +14,14 @@
     let keyPair = null;
     let filter = 'all';
     let query = '';
+    let notifyWs = null;
+
+    // Track shown call notifications and last toast time to prevent spam
+    const shownCallAlerts = new Set();
+    const callAlertEls = new Map();
+    const seenMessageIds = new Set();
+    let lastToastAt = 0;
+    let lastCallAlertAt = 0;
 
     function rowEl(a) { return a.closest('.chat-row'); }
 
@@ -57,7 +65,20 @@
         } else if (b) b.remove();
     }
 
-    /* ---------- per-conversation actions (right-click / long-press) ---------- */
+    function reorderRows() {
+        const list = UI.q('#rooms-list');
+        if (!list) return;
+        rows.forEach(r => {
+            const li = r.closest('li');
+            if (li) { li._row = r; if (!li.isConnected) list.appendChild(li); }
+        });
+        const items = rows.map(r => r.closest('li')).filter(Boolean);
+        const rank = (r) => (r._pinned ? 0 : r._archived ? 2 : 1);
+        const lastId = (r) => (r._last ? r._last.id : 0);
+        items.sort((a, b) => (rank(a._row) - rank(b._row)) || (lastId(b._row) - lastId(a._row)));
+        items.forEach(li => list.appendChild(li));
+    }
+
     let pressTimer = null, pressHeld = false, pressFrom = null;
 
     function closeRoomMenu() {
@@ -146,7 +167,6 @@
             if (!pressFrom) return;
             if (Math.abs(e.clientX - pressFrom.x) > 10 || Math.abs(e.clientY - pressFrom.y) > 10) cancel();
         });
-        /* the press that opened the menu must not also open the chat */
         r.addEventListener('click', (e) => {
             if (!pressHeld) return;
             pressHeld = false;
@@ -161,7 +181,8 @@
         const who = mine ? 'شما: ' : (last.sender_username + ': ');
         if (last.kind === 'deleted') return { text: 'پیام حذف‌شده', mine };
         if (KIND_LABEL[last.kind] && last.kind !== 'text') {
-            if (last.file_name && last.kind === 'file') return { text: '📎 ' + last.file_name, mine };
+            const isPlaceholder = /^(enc\.bin|file\.bin|(image|video|audio|voice|file)\.enc)$/i.test(String(last.file_name || '').trim());
+            if (last.file_name && last.kind === 'file' && !isPlaceholder) return { text: '📎 ' + last.file_name, mine };
             return { text: KIND_LABEL[last.kind], mine };
         }
         try {
@@ -176,27 +197,34 @@
         }
     }
 
-    async function hydratePreviews() {
+    async function hydrateRowPreview(r) {
+        const p = UI.q('.prev', r);
+        if (!p) return;
         if (!UI.prefs.show_previews) {
-            rows.forEach(r => {
-                const p = UI.q('.prev', r);
-                if (p) { p.classList.remove('loading'); p.textContent = 'پیام جدید'; }
-            });
+            p.classList.remove('loading');
+            p.textContent = 'پیام جدید';
             return;
         }
-        for (const r of rows) {
-            const p = UI.q('.prev', r);
-            if (!p || !r._last) { if (p) { p.classList.remove('loading'); p.textContent = '—'; } continue; }
-            const { text } = await decryptPreview(r._last);
+        if (!r._last) {
             p.classList.remove('loading');
-            p.textContent = text;
+            p.textContent = '—';
+            return;
+        }
+        const { text } = await decryptPreview(r._last);
+        p.classList.remove('loading');
+        p.textContent = text;
+    }
+
+    async function hydratePreviews() {
+        for (const r of rows) {
+            await hydrateRowPreview(r);
         }
     }
 
     async function load() {
         let data;
         try { data = await UI.getJSON('/api/rooms/summary/'); }
-        catch (e) { UI.toast('لیست گفتگوها بارگذاری نشد', 'err'); return; }
+        catch (e) { return; }
         summary = {};
         rows.forEach(r => { r._last = null; r._unread = 0; r._muted = false; r._pinned = false; r._archived = false; r._ts = ''; });
 
@@ -211,20 +239,160 @@
             paint(r);
         });
 
-        const list = UI.q('#rooms-list');
-        if (list) {
-            rows.forEach(r => {
-                const li = r.closest('li');
-                if (li) { li._row = r; if (!li.isConnected) list.appendChild(li); }
-            });
-            const items = rows.map(r => r.closest('li')).filter(Boolean);
-            const rank = (r) => (r._pinned ? 0 : r._archived ? 2 : 1);
-            const lastId = (r) => (r._last ? r._last.id : 0);
-            items.sort((a, b) => (rank(a._row) - rank(b._row)) || (lastId(b._row) - lastId(a._row)));
-            items.forEach(li => list.appendChild(li));
-        }
+        reorderRows();
         await hydratePreviews();
         rows.forEach(paint);
+    }
+
+    function dismissCallAlert(key) {
+        const el = callAlertEls.get(key);
+        if (!el) return;
+        callAlertEls.delete(key);
+        el.classList.remove('show');
+        setTimeout(() => el.remove(), 300);
+    }
+
+    async function showSingleCallAlert(evt) {
+        if (!evt || !evt.call_session_id) return;
+        if (Number(evt.from) === Number(window.APP.me.id)) return;
+
+        const key = `${evt.room_id}:${evt.call_session_id}`;
+        if (shownCallAlerts.has(key)) return;
+        shownCallAlerts.add(key);
+
+        const now = Date.now();
+        if (now - lastCallAlertAt < 800) return;
+        lastCallAlertAt = now;
+
+        const isVideo = evt.call_kind === 'video';
+        const label = isVideo ? 'تماس تصویری' : 'تماس صوتی';
+        const targetUrl = `/rooms/${evt.room_id}/?join_call=${evt.call_session_id}&call_kind=${isVideo ? 'video' : 'audio'}`;
+        const subtitle = evt.is_group && evt.room_name
+            ? `${evt.from_username} در گروه «${evt.room_name}»`
+            : `از طرف ${evt.from_username || ''}`;
+
+        if (UI.prefs.sounds !== false) UI.ping('recv');
+
+        const host = UI.q('#toast-host');
+        if (host) {
+            const card = document.createElement('div');
+            card.className = 'toast call-alert';
+            card.innerHTML =
+                `<span class="call-alert-icon">${UI.icon(isVideo ? 'camera' : 'phone')}</span>` +
+                `<div class="call-alert-body">` +
+                `<strong>${UI.esc(label)}</strong>` +
+                `<span>${UI.esc(subtitle)}</span>` +
+                `</div>` +
+                `<div class="call-alert-actions">` +
+                `<a class="btn btn-primary btn-sm" href="${targetUrl}">پیوستن</a>` +
+                `<button type="button" class="btn btn-ghost btn-sm" data-dismiss="1">بستن</button>` +
+                `</div>`;
+            const closeBtn = card.querySelector('[data-dismiss]');
+            if (closeBtn) closeBtn.addEventListener('click', () => dismissCallAlert(key));
+            host.appendChild(card);
+            callAlertEls.set(key, card);
+            requestAnimationFrame(() => card.classList.add('show'));
+            setTimeout(() => dismissCallAlert(key), 25000);
+        } else {
+            UI.toast(`${label} — ${subtitle}`, 'info', 6000);
+        }
+
+        if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            const title = `${label} از ${evt.from_username || ''}`;
+            const body = evt.is_group && evt.room_name
+                ? `${evt.from_username} در گروه «${evt.room_name}» تماس گرفته است`
+                : `${evt.from_username} در حال ${label} با شما است`;
+            try {
+                const reg = UI.sw && (await UI.sw.reg());
+                if (reg && reg.showNotification) {
+                    await reg.showNotification(title, {
+                        body,
+                        icon: '/static/icons/icon-192.png',
+                        badge: '/static/icons/icon-192.png',
+                        tag: `kheyr-call-${key}`,
+                        requireInteraction: true,
+                        dir: 'rtl',
+                        lang: 'fa',
+                        data: {
+                            type: 'call_invite',
+                            room_id: Number(evt.room_id),
+                            call_session_id: Number(evt.call_session_id),
+                            call_kind: isVideo ? 'video' : 'audio',
+                            url: targetUrl,
+                        },
+                        actions: [
+                            { action: 'join', title: 'پیوستن به تماس' },
+                            { action: 'dismiss', title: 'رد کردن' },
+                        ],
+                    });
+                } else {
+                    const n = new Notification(`پیام‌رسان خیر — ${label}`, {
+                        body,
+                        icon: '/static/icons/icon-192.png',
+                        tag: `kheyr-call-${key}`,
+                        requireInteraction: true,
+                    });
+                    n.onclick = () => {
+                        window.focus();
+                        location.href = targetUrl;
+                    };
+                }
+            } catch (e) {}
+        }
+    }
+
+    async function handleLiveActivity(evt) {
+        if (!evt) return;
+        if (evt.type === 'call_invite') {
+            await showSingleCallAlert(evt);
+            return;
+        }
+        if (evt.type === 'call_ended') {
+            const key = `${evt.room_id}:${evt.call_session_id}`;
+            dismissCallAlert(key);
+            shownCallAlerts.delete(key);
+            return;
+        }
+        if (evt.type !== 'room_activity' || !evt.message) return;
+        const msg = evt.message;
+        if (msg.id && seenMessageIds.has(msg.id)) return;
+        if (msg.id) seenMessageIds.add(msg.id);
+
+        const link = UI.q('.chat-row[data-room-id="' + evt.room_id + '"]');
+        if (!link) {
+            await load();
+            return;
+        }
+        const r = rowEl(link);
+        const isMine = Number(msg.sender_id) === Number(window.APP.me.id);
+        r._last = msg;
+        r._ts = msg.timestamp || new Date().toISOString();
+        if (!isMine && !r._archived) {
+            r._unread = (r._unread || 0) + 1;
+            if (UI.prefs.sounds !== false && !r._muted && Date.now() - lastToastAt > 1500) {
+                lastToastAt = Date.now();
+                UI.ping('recv');
+            }
+        }
+        await hydrateRowPreview(r);
+        reorderRows();
+        rows.forEach(paint);
+    }
+
+    function connectNotifyWs() {
+        if (notifyWs && (notifyWs.readyState === WebSocket.OPEN || notifyWs.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        notifyWs = new WebSocket(`${proto}://${location.host}/ws/notify/`);
+        notifyWs.onmessage = (e) => {
+            let d;
+            try { d = JSON.parse(e.data); } catch (err) { return; }
+            handleLiveActivity(d);
+        };
+        notifyWs.onclose = () => {
+            setTimeout(connectNotifyWs, 4000);
+        };
     }
 
     function wireCreateCard() {
@@ -318,6 +486,8 @@
 
         wire();
         await load();
+        connectNotifyWs();
+        setInterval(() => { if (!document.hidden && summary) load(); }, 6000);
         if (!keyPair) {
             rows.forEach(r => {
                 const p = UI.q('.prev', r);

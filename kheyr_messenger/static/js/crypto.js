@@ -56,6 +56,20 @@ const CryptoHelpers = {
     publicKeyToB64(publicKey) { return this.b64(publicKey); },
     publicKeyFromB64(b64) { return new Uint8Array(this.unb64(b64)); },
 
+    async keyFingerprint(pubB64) {
+        if (!pubB64) return '';
+        try {
+            const bytes = new Uint8Array(this.unb64(pubB64));
+            const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            const hex = Array.from(digest.slice(0, 16))
+                .map(b => b.toString(16).padStart(2, '0').toUpperCase())
+                .join('');
+            return (hex.match(/.{1,4}/g) || [hex]).join(' ');
+        } catch (e) {
+            return '';
+        }
+    },
+
     // ============================================
     // رمزنگاری: کلید AES را با NaCl Box برای هر عضو
     // encrypted_keys[uid] = { nonce, box, sender_pub }

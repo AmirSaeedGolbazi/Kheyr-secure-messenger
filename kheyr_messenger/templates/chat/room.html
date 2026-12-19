@@ -50,6 +50,16 @@
         <button type="button" class="btn-icon" id="pin-bar-close" aria-label="بستن"><svg class="icon"><use href="#i-x"/></svg></button>
     </div>
 
+    <div class="key-warn-bar" id="key-change-banner" style="display:none" role="alert">
+        <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
+        <div class="kw-txt">
+            <strong>هشدار تغییر کلید امنیتی!</strong>
+            <span id="key-change-names"></span>
+        </div>
+        <div class="grow"></div>
+        <button type="button" class="btn btn-danger btn-sm" id="btn-safety-open">بررسی کد امنیتی</button>
+    </div>
+
     <div id="chat-log" class="chat-log" aria-live="polite"></div>
 
     <button type="button" class="jump-pill glass" id="jump-bottom" style="display:none" aria-label="پرش به آخرین پیام">
@@ -60,31 +70,46 @@
     <div id="upload-progress" class="hint" style="display:none; padding:0 14px 6px"></div>
 
     <!-- livekit call surfaces -->
-    <div id="group-invite-box" class="callout warn" style="display:none; margin:0 12px 8px">
-        <strong id="group-invite-from"></strong> در حال تماس است.
+    <div id="group-invite-box" class="lk-invite-banner" style="display:none">
+        <span class="lk-invite-icon" aria-hidden="true">
+            <svg class="icon" id="group-invite-icon"><use href="#i-camera"/></svg>
+        </span>
+        <div class="lk-invite-text">
+            <strong id="group-invite-from"></strong>
+            <span id="group-invite-kind">در حال تماس است</span>
+        </div>
         <div class="grow"></div>
-        <button type="button" id="group-invite-join" class="btn btn-primary btn-sm">ورود</button>
+        <button type="button" id="group-invite-join" class="btn btn-primary btn-sm">پیوستن</button>
         <button type="button" id="group-invite-ignore" class="btn btn-ghost btn-sm">بعداً</button>
     </div>
-    <div id="group-call-box" class="card" style="display:none; margin:0 12px 8px; background:#0c0f16">
-        <div class="row" style="gap:6px;color:#5ad196;font-size:.78rem;margin-bottom:6px">
-            <svg class="icon"><use href="#i-lock"/></svg> تماس کاملاً رمزنگاری (E2EE) فعال است
+    <div id="group-call-box" class="lk-call-box" style="display:none">
+        <div class="lk-topbar">
+            <span class="lk-e2ee-badge">
+                <svg class="icon"><use href="#i-lock"/></svg> تماس رمزنگاری‌شده (E2EE)
+            </span>
+            <span class="lk-call-status" id="lk-call-status">در حال اتصال…</span>
         </div>
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-start">
-            <div id="lk-local-box" style="width:180px">
-                <div class="muted small" style="color:#fff">شما</div>
+        <div class="lk-stage" id="lk-stage">
+            <div id="lk-remote-container" class="lk-remote-grid" data-count="0"></div>
+            <div id="lk-local-box" class="lk-local-pip">
+                <div class="lk-avatar-ph" id="lk-local-ph">
+                    <svg class="icon"><use href="#i-video-off"/></svg>
+                </div>
+                <div class="lk-label">شما</div>
             </div>
-            <div id="lk-remote-container" class="row" style="flex:1;gap:8px;flex-wrap:wrap"></div>
         </div>
-        <div class="row" style="gap:8px;margin-top:10px">
-            <button type="button" id="group-toggle-mic" class="btn btn-ghost btn-sm">
-                <svg class="icon"><use href="#i-mic"/></svg> میکروفون
+        <div class="lk-controls" id="lk-controls">
+            <button type="button" id="group-toggle-mic" class="lk-ctrl-btn" title="میکروفون">
+                <svg class="icon"><use href="#i-mic"/></svg><span>میکروفون</span>
             </button>
-            <button type="button" id="group-toggle-cam" class="btn btn-ghost btn-sm">
-                <svg class="icon"><use href="#i-eye"/></svg> دوربین
+            <button type="button" id="group-toggle-cam" class="lk-ctrl-btn" title="دوربین">
+                <svg class="icon"><use href="#i-camera"/></svg><span>دوربین</span>
             </button>
-            <button type="button" id="group-hangup" class="btn btn-danger btn-sm">
-                <svg class="icon"><use href="#i-phone-off"/></svg> قطع
+            <button type="button" id="group-toggle-fs" class="lk-ctrl-btn" title="تمام‌صفحه">
+                <svg class="icon"><use href="#i-expand"/></svg><span>تمام‌صفحه</span>
+            </button>
+            <button type="button" id="group-hangup" class="lk-ctrl-btn lk-hangup" title="قطع تماس">
+                <svg class="icon"><use href="#i-phone-off"/></svg><span>قطع</span>
             </button>
         </div>
     </div>
@@ -183,6 +208,11 @@
         <ul id="drawer-members" style="list-style:none;margin:0;padding:0"></ul>
     </div>
     <div class="set-group">
+        <h3>کدهای امنیتی (Safety Numbers)</h3>
+        <p class="muted small" style="margin:0 0 8px">برای اطمینان از عدم جایگزینی کلید توسط سرور، این کد را با مخاطب مقایسه کنید.</p>
+        <ul id="drawer-fingerprints" class="fp-list"></ul>
+    </div>
+    <div class="set-group">
         <h3>رسانه‌های مشترک</h3>
         <div class="shared-grid" id="drawer-media"></div>
     </div>
@@ -260,6 +290,23 @@
     </div>
 </div>
 
+<!-- key change / safety number modal -->
+<div class="overlay" id="safety-overlay">
+    <div class="modal glass-strong" role="dialog" aria-label="تأیید تغییر کلید امنیتی">
+        <h3>هشدار تغییر کلید امنیتی</h3>
+        <p class="muted small" style="line-height:1.6">
+            کلید عمومی یکی از اعضا با کلید ذخیره‌شده روی دستگاه شما متفاوت است.
+            این اتفاق می‌تواند نشانه تغییر رمز/پاک‌سازی حساب کاربر <strong>یا</strong> تلاش سرور برای شنود (MITM) باشد.
+            تا زمان تأیید، ارسال پیام و تماس جدید مسدود است.
+        </p>
+        <div id="safety-diff-list" class="fp-diff-list"></div>
+        <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" id="safety-cancel">فعلاً ارسال نکن</button>
+            <button type="button" class="btn btn-danger" id="btn-accept-new-keys">کد را بررسی کردم؛ تأیید کلید جدید</button>
+        </div>
+    </div>
+</div>
+
 <!-- key re-entry (duress gate) -->
 <div class="overlay" id="reenter-pwd">
     <div class="modal glass-strong" role="dialog" aria-label="تأیید رمز">
@@ -281,7 +328,7 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.5.7/dist/livekit-client.umd.min.js"></script>
+<script src="{% static 'js/livekit-client.umd.min.js' %}"></script>
 <script src="{% static 'js/tweetnacl.min.js' %}"></script>
 <script src="{% static 'js/crypto.js' %}"></script>
 <script src="{% static 'js/keydb.js' %}"></script>

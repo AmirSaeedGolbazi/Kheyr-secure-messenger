@@ -6,7 +6,6 @@ from django.core.management.base import BaseCommand, CommandError
 
 
 def derive_auth_hash(username, password):
-    # Mirrors CryptoHelpers.deriveAuthHash in static/js/crypto.js
     digest = hashlib.pbkdf2_hmac(
         'sha256',
         password.encode('utf-8'),
@@ -43,17 +42,12 @@ class Command(BaseCommand):
             raise CommandError('Password must not be empty.')
 
         user.set_password(derive_auth_hash(username, password))
-        # Rotating only the main password leaves the previous one live as a
-        # duress key, and a duress login deletes every message in the database.
         user.duress_password = ''
         user.is_active = True
         user.save(update_fields=['password', 'duress_password', 'is_active'])
         self.stdout.write(self.style.SUCCESS(
-            f'Password updated for {username}. Sign in on the app login page '
-            'with it; /admin/ raw-password login no longer works, but staff '
-            'users can open /admin/ from their active app session.'
+            f'Password updated for {username}. Sign in on the app login page.'
         ))
         self.stdout.write(self.style.WARNING(
-            f'Duress password for {username} cleared. Re-register it if you '
-            'still want the panic-wipe, and never reuse the main password.'
+            f'Duress password for {username} cleared.'
         ))

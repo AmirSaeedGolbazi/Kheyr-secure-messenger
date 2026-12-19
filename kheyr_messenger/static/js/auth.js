@@ -9,7 +9,7 @@
 
     let debounceTimer = null;
     let lastChecked = '';
-    let usernameAvailable = true;
+    let usernameAvailable = false;
 
     function setFeedback(msg, color) {
         usernameFeedback.textContent = msg;
@@ -23,39 +23,60 @@
 
     async function checkUsername() {
         const val = usernameInput.value.trim();
-        if (!val) { setFeedback('', ''); usernameAvailable = true; updateSubmit(); return; }
+        if (!val) {
+            lastChecked = '';
+            setFeedback('', '');
+            usernameAvailable = false;
+            updateSubmit();
+            return;
+        }
         if (val === lastChecked) return;
         lastChecked = val;
 
-        if (!/^[a-zA-Z0-9_]+$/.test(val)) {
-            setFeedback('فقط حروف انگلیسی، اعداد و _ مجاز است.', '#c0392b');
+        if (!/^[a-zA-Z0-9_]{3,32}$/.test(val)) {
+            setFeedback('نام کاربری باید ۳ تا ۳۲ کاراکتر (حروف انگلیسی، عدد یا _) باشد.', '#c0392b');
             usernameAvailable = false;
             updateSubmit();
             return;
         }
 
         setFeedback('در حال بررسی…', '#7a4a4a');
+        usernameAvailable = false;
+        updateSubmit();
         try {
-            const res = await fetch('/accounts/api/check-username/?username=' + encodeURIComponent(val));
+            const res = await fetch('/accounts/api/check-username/?username=' + encodeURIComponent(val), {
+                cache: 'no-store',
+                headers: { 'Accept': 'application/json' },
+            });
+            if (!res.ok) {
+                setFeedback('خطا در بررسی نام کاربری', '#c0392b');
+                usernameAvailable = false;
+                updateSubmit();
+                return;
+            }
             const data = await res.json();
             if (val !== usernameInput.value.trim()) return;
-            if (data.exists) {
+            if (data.exists === true || data.available === false) {
                 setFeedback('این نام کاربری قبلاً گرفته شده است.', '#c0392b');
                 usernameAvailable = false;
-            } else {
+            } else if (data.available === true) {
                 setFeedback('این نام کاربری آزاد است.', '#2a7');
                 usernameAvailable = true;
+            } else {
+                setFeedback('خطا در پاسخ سرور', '#c0392b');
+                usernameAvailable = false;
             }
         } catch (e) {
-            setFeedback('خطا در بررسی', '#c0392b');
-            usernameAvailable = true;
+            setFeedback('خطا در اتصال به سرور', '#c0392b');
+            usernameAvailable = false;
         }
         updateSubmit();
     }
 
     usernameInput.addEventListener('input', function () {
+        lastChecked = '';
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(checkUsername, 300);
+        debounceTimer = setTimeout(checkUsername, 250);
     });
 
     if (usernameInput.value.trim()) checkUsername();
@@ -66,7 +87,7 @@
 
     function fail(msg) {
         if (window.UI && UI.toast) UI.toast(msg, 'err', 5000);
-        else console.error(msg);
+        else alert(msg);
     }
 
     function busy(form, on) {
@@ -122,7 +143,7 @@
             const p1 = document.getElementById('pwd1').value;
             const p2 = document.getElementById('pwd2').value;
             if (!username || !p1 || !p2) { fail('همه‌ی فیلدها را پر کنید'); return; }
-            if (p2 == p1) { fail('دو رمز باید متفاوت‌ از یکدیگر باشند'); return; }
+            if (p2 === p1) { fail('دو رمز باید متفاوت از یکدیگر باشند'); return; }
             busy(regForm, true);
             try {
                 if (typeof nacl === 'undefined') throw new Error('tweetnacl بارگذاری نشد');
@@ -176,6 +197,6 @@
 
     /* ---------- integrity warning once keys are stale ---------- */
     if (window.location.search.indexOf('wiped=1') >= 0 && window.UI) {
-        UI.toast('همه‌ی داده‌ها پاک شده‌اند؛ دوباره وارد شوید', 'err', 6000);
+        UI.toast('داده‌های شما پاک شده‌اند؛ دوباره وارد شوید', 'err', 6000);
     }
 })();
